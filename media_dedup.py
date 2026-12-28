@@ -10,17 +10,20 @@ apart. Videos use that same picture hash on several frames spread through
 the file. A small 4x4 brightness check stops different flat colors from
 matching.
 
-Only picture and video files are read. The default mode is read only: it
-prints what it would move and does not change either directory. Pass
--enableWrite to move duplicates that are not under the primary directory into
-a ToBeDelete folder on the same drive. Nothing is deleted.
+The first directory is the Source drive, the master copy. It is never
+modified. The second directory is the Scanned drive. Both are hashed in
+memory. A scanned file that matches the Source drive is marked
+Tag_Duplicated. A scanned file that matches nothing on the Source drive is
+marked Tag_NotOnSource. The folder layout under those tags matches the
+Scanned drive.
 
-Low-detail hashes (almost no edges) and videos whose duration cannot be read
-are listed and left in place. Review those yourself.
+Each tag folder gets a MarkedFiles list. Files stay where they are until
+--relocateFiles is set. Relocation only moves files on the Scanned drive.
+Nothing is deleted.
 
 Run:
-  /Users/adrian/Documents/GitHub/dirSync/.venv/bin/python /Users/adrian/Documents/GitHub/dirSync/media_dedup.py /Volumes/DriveA /Volumes/DriveB
-  /Users/adrian/Documents/GitHub/dirSync/.venv/bin/python /Users/adrian/Documents/GitHub/dirSync/media_dedup.py /Volumes/DriveA /Volumes/DriveB -enableWrite
+  python media_dedup.py E:\\Source F:\\Scanned
+  python media_dedup.py E:\\Source F:\\Scanned --relocateFiles
 """
 
 from __future__ import annotations
@@ -52,8 +55,13 @@ def _reexec_with_project_venv() -> None:
     if os.environ.get("DIRSYNC_VENV") == "1":
         return
     venv_root = Path(__file__).resolve().parent / ".venv"
-    venv_python = venv_root / "bin" / "python"
-    if not venv_python.is_file():
+    venv_python = None
+    for relative in (Path("bin") / "python", Path("Scripts") / "python.exe"):
+        candidate = venv_root / relative
+        if candidate.is_file():
+            venv_python = candidate
+            break
+    if venv_python is None:
         return
     try:
         if Path(sys.prefix).resolve() == venv_root.resolve():
@@ -98,8 +106,15 @@ VIDEO_EXT = frozenset({
 MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
 
 # Directory names that are not part of a library. Compared case-insensitively.
+TAG_DUPLICATED = "Tag_Duplicated"
+TAG_NOT_ON_SOURCE = "Tag_NotOnSource"
+MARKED_FILES = "MarkedFiles"
+TAG_NAMES = frozenset({TAG_DUPLICATED.lower(), TAG_NOT_ON_SOURCE.lower(), "tobedelete"})
+
 SKIP_DIR_NAMES = frozenset({
     "tobedelete",
+    "tag_duplicated",
+    "tag_notonsource",
     ".trashes",
     ".trash",
     ".spotlight-v100",
@@ -127,7 +142,6 @@ class Config:
     samples: int
     threshold: int
     mae_max: float
-    include_low_detail: bool
     workers: int
     ffmpeg: str | None
     ffprobe: str | None
@@ -155,19 +169,19 @@ class HashError:
 class Move:
     source: Path
     dest: Path
-    keep: Path
     root: Path
     kind: str
     note: str
     hash_hex: str
+    tag: str
+    keep: Path | None
 
 
 @dataclass
 class Plan:
-    moves: list[Move]
-    held: list[Move]
-    outside_only: list[list[MediaFile]]
-    primary_extras: int
+    duplicated: list[Move]
+    not_on_source: list[Move]
+    source_only: int
 
 
 def find_tool(name: str) -> str | None:
@@ -785,54 +799,42 @@ class PrimaryIndex:
         return [objects[path] for path, count in counts.items() if count >= need]
 
 
-def make_move(item: MediaFile, keep: MediaFile, low: bool) -> Move:
+def make_move(item: MediaFile, scanned: Path, tag: str, keep: MediaFile | None) -> Move:
     notes: list[str] = []
-    if low:
+    if file_is_low_detail(item) or (keep is not None and file_is_low_detail(keep)):
         notes.append("LOW-DETAIL")
-    unknown = item.kind == "video" and (item.duration is None or keep.duration is None)
-    if unknown:
+    if item.kind == "video" and (item.duration is None or (keep is not None and keep.duration is None)):
         notes.append("UNKNOWN-DURATION")
-    rel = item.path.relative_to(item.root)
+    relative = item.path.relative_to(scanned)
     return Move(
         source=item.path,
-        dest=item.root / "ToBeDelete" / rel,
-        keep=keep.path,
-        root=item.root,
+        dest=scanned / tag / relative,
+        root=scanned,
         kind=item.kind,
         note=",".join(notes),
         hash_hex=",".join(item.dhashes),
+        tag=tag,
+        keep=None if keep is None else keep.path,
     )
 
 
-def build_plan(files: list[MediaFile], primary: Path, cfg: Config) -> Plan:
-    primary_files = [item for item in files if item.root == primary]
-    others = [item for item in files if item.root != primary]
-    index = PrimaryIndex(primary_files, cfg)
-    moves: list[Move] = []
-    held: list[Move] = []
-    unmatched: list[MediaFile] = []
-    for item in others:
-        keep = index.best(item)
-        if keep is None:
-            unmatched.append(item)
-            continue
-        low = file_is_low_detail(item) or file_is_low_detail(keep)
-        unknown = item.kind == "video" and (item.duration is None or keep.duration is None)
-        move = make_move(item, keep, low)
-        # Flat images and unreadable durations are where a perceptual hash can collide.
-        if unknown or (low and not cfg.include_low_detail):
-            held.append(move)
+def build_plan(files: list[MediaFile], source: Path, scanned: Path, cfg: Config) -> Plan:
+    source_files = [item for item in files if item.root == source]
+    scanned_files = [item for item in files if item.root == scanned]
+    source_index = PrimaryIndex(source_files, cfg)
+    scanned_index = PrimaryIndex(scanned_files, cfg)
+    duplicated: list[Move] = []
+    not_on_source: list[Move] = []
+    for item in scanned_files:
+        match = source_index.best(item)
+        if match is None:
+            not_on_source.append(make_move(item, scanned, TAG_NOT_ON_SOURCE, None))
         else:
-            moves.append(move)
-    moves.sort(key=lambda item: str(item.source))
-    held.sort(key=lambda item: str(item.source))
-    outside_only = [
-        sorted(group, key=lambda item: str(item.path))
-        for group in group_similar(unmatched, cfg)
-    ]
-    primary_groups = group_similar(primary_files, cfg)
-    primary_extras = sum(len(group) - 1 for group in primary_groups)
-    return Plan(moves, held, outside_only, primary_extras)
+            duplicated.append(make_move(item, scanned, TAG_DUPLICATED, match))
+    source_only = sum(1 for item in source_files if scanned_index.best(item) is None)
+    duplicated.sort(key=lambda item: str(item.source))
+    not_on_source.sort(key=lambda item: str(item.source))
+    return Plan(duplicated, not_on_source, source_only)
 
 
 def print_capped(lines: list[str], cap: int = LIST_CAP) -> None:
@@ -843,58 +845,17 @@ def print_capped(lines: list[str], cap: int = LIST_CAP) -> None:
         print(f"  ... and {extra} more")
 
 
-def print_plan(
-    primary: Path,
-    roots: list[Path],
-    plan: Plan,
-    errors: list[HashError],
-    file_count: int,
-) -> None:
-    other = [root for root in roots if root != primary]
+def print_plan(source: Path, scanned: Path, plan: Plan, errors: list[HashError]) -> None:
     print()
-    print(f"Primary (files here are kept): {primary}")
-    if other:
-        print(f"Other directory: {other[0]}")
-    print(f"Readable media files: {file_count}")
-    print(f"Duplicates to relocate: {len(plan.moves)}")
-    print(f"Held for manual review: {len(plan.held)}")
-    print(f"Extra copies inside the primary, left in place: {plan.primary_extras}")
-    print(f"Duplicate groups only outside the primary: {len(plan.outside_only)}")
-    if plan.moves:
-        print()
-        print("Would relocate:")
-        for item in plan.moves:
-            print(f"  {item.source}")
-            print(f"    keep: {item.keep}")
-            print(f"    to:   {item.dest}")
-            if item.note:
-                print(f"    note: {item.note}")
-    if plan.held:
-        print()
-        print("Not relocated. Low-detail hash or unknown video duration:")
-        lines = []
-        for item in plan.held:
-            lines.append(f"  {item.source}")
-            lines.append(f"    keep: {item.keep}")
-            if item.note:
-                lines.append(f"    note: {item.note}")
-        print_capped(lines)
-        print("Pass --include-low-detail to relocate LOW-DETAIL matches too.")
-        print("UNKNOWN-DURATION videos stay in place.")
-    if plan.outside_only:
-        print()
-        print("Left in place. The primary directory has no copy of these duplicates:")
-        lines = []
-        for group in plan.outside_only:
-            lines.append(f"  group ({len(group)} files):")
-            for item in group:
-                lines.append(f"    {item.path}")
-        print_capped(lines)
+    print(f"Source (master, not modified): {source}")
+    print(f"Scanned (this drive is tagged): {scanned}")
+    print(f"Duplicates on Scanned, marked {TAG_DUPLICATED}: {len(plan.duplicated)}")
+    print(f"On Scanned but not on Source, marked {TAG_NOT_ON_SOURCE}: {len(plan.not_on_source)}")
+    print(f"Only on Source, left alone: {plan.source_only}")
     if errors:
         print()
-        print(f"Unreadable media files: {len(errors)}")
-        lines = [f"  {item.path}: {item.message}" for item in errors]
-        print_capped(lines)
+        print(f"Unreadable media files, left in place: {len(errors)}")
+        print_capped([f"  {item.path}: {item.message}" for item in errors])
 
 
 def clean_field(value: object) -> str:
@@ -911,99 +872,88 @@ def unique_dest(dest: Path) -> Path:
     raise OSError(f"too many name collisions for {dest}")
 
 
-def append_manifest(item: Move, dest: Path) -> None:
-    manifest = item.root / "ToBeDelete" / "MANIFEST.tsv"
-    is_new = not manifest.exists()
-    when = datetime.now().isoformat(timespec="seconds")
-    line = "\t".join([
-        when,
-        clean_field(item.source),
-        clean_field(dest),
-        clean_field(item.keep),
-        item.kind,
-        item.note,
-        item.hash_hex,
-    ])
-    with manifest.open("a", encoding="utf-8") as handle:
-        if is_new:
-            handle.write("when\toriginal\trelocated\tkept\tkind\tnote\thash\n")
-        handle.write(line + "\n")
+def marked_text(
+    source: Path,
+    scanned: Path,
+    tag: str,
+    moves: list[Move],
+    outcomes: dict[Path, str],
+) -> str:
+    lines = [
+        "DirSync marked files",
+        f"Tag: {tag}",
+        f"Source (master, not modified): {source}",
+        f"Scanned: {scanned}",
+        f"When: {datetime.now().isoformat(timespec='seconds')}",
+        f"Count: {len(moves)}",
+        "",
+    ]
+    if tag == TAG_DUPLICATED:
+        lines.append("These files on the Scanned drive match a picture or video on the Source drive.")
+    else:
+        lines.append("These files are on the Scanned drive and do not match anything on the Source drive.")
+    lines.append("Nothing is deleted. The Source drive is not changed.")
+    lines.append("")
+    for item in moves:
+        status = outcomes.get(item.source, "planned")
+        lines.append(clean_field(item.source))
+        if item.keep is not None:
+            lines.append(f"  matches: {clean_field(item.keep)}")
+        lines.append(f"  to: {clean_field(item.dest)}")
+        lines.append(f"  status: {clean_field(status)}")
+        if item.note:
+            lines.append(f"  note: {item.note}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_marked(
+    source: Path,
+    scanned: Path,
+    tag: str,
+    moves: list[Move],
+    outcomes: dict[Path, str],
+) -> Path:
+    folder = scanned / tag
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / MARKED_FILES
+    path.write_text(marked_text(source, scanned, tag, moves, outcomes), encoding="utf-8")
+    return path
 
 
 def place(item: Move) -> Path:
-    if "ToBeDelete" in item.source.parts:
-        raise OSError("refusing to move a file already in ToBeDelete")
+    if any(part.lower() in TAG_NAMES for part in item.source.parts):
+        raise OSError("refusing to move a file already inside a tag folder")
     if not item.source.is_file() or item.source.is_symlink():
         raise OSError("source is missing or not a regular file")
-    folder = item.root / "ToBeDelete"
+    folder = item.root / item.tag
     if not item.dest.is_relative_to(folder):
-        raise OSError("destination escaped ToBeDelete")
+        raise OSError(f"destination escaped {item.tag}")
     item.dest.parent.mkdir(parents=True, exist_ok=True)
     dest = unique_dest(item.dest)
     shutil.move(str(item.source), str(dest))
-    try:
-        append_manifest(item, dest)
-    except OSError as exc:
-        print(f"Moved but could not write manifest for {item.source}: {exc}", file=sys.stderr)
     return dest
 
 
-def commit_moves(moves: list[Move]) -> int:
-    print()
-    print(f"WRITE ENABLED. This will relocate {len(moves)} file(s) into ToBeDelete.")
-    print("Files are moved, not deleted. ToBeDelete is on the same drive as the file.")
-    try:
-        answer = input("Type YES to relocate them: ")
-    except EOFError:
-        print("\nAborted. No files were moved.")
-        return 2
-    if answer.strip() != "YES":
-        print("Aborted. No files were moved.")
-        return 2
-    moved = 0
-    failed = 0
+def relocate_marks(moves: list[Move]) -> dict[Path, str]:
+    outcomes: dict[Path, str] = {}
     for item in moves:
         try:
             dest = place(item)
         except OSError as exc:
             print(f"FAILED {item.source}: {exc}", file=sys.stderr)
-            failed += 1
+            outcomes[item.source] = f"failed: {exc}"
             continue
-        moved += 1
+        outcomes[item.source] = "moved"
         print(f"moved {item.source} -> {dest}")
-    print(f"Relocated {moved} file(s). Failed {failed}.")
-    return 1 if failed else 0
+    return outcomes
 
 
-def choose_primary(roots: list[Path], plans: dict[Path, Plan], preset: int | None) -> Path:
-    print()
-    print("Which directory do you want as primary?")
-    print("Files under the primary directory are kept.")
-    print("Duplicates that are not under it can be relocated to ToBeDelete.")
-    for index, root in enumerate(roots, start=1):
-        count = len(plans[root].moves)
-        print(f"  {index}) {root}")
-        print(f"     choosing this primary would relocate {count} file(s)")
-    if preset is not None:
-        print(f"Primary set from --primary {preset}.")
-        return roots[preset - 1]
-    while True:
-        try:
-            answer = input("Primary [1 or 2]: ").strip()
-        except EOFError:
-            print("\nNo primary selected. No files were moved.", file=sys.stderr)
-            raise SystemExit(2)
-        if answer in {"1", "2"}:
-            return roots[int(answer) - 1]
-        for root in roots:
-            if answer == str(root):
-                return root
-        print("Enter 1 or 2.")
-
-
-def print_banner(enable_write: bool, cfg: Config) -> None:
-    mode = "WRITE ENABLED (-enableWrite)" if enable_write else "READ ONLY"
-    print(f"media_dedup  [{mode}]")
+def print_banner(source: Path, scanned: Path, relocate: bool, cfg: Config) -> None:
+    mode = "RELOCATE (--relocateFiles)" if relocate else "MARK ONLY"
+    print(f"DirSync  [{mode}]")
+    print(f"Source (master, not modified): {source}")
+    print(f"Scanned: {scanned}")
     print("Pictures and videos only. Other files are ignored.")
     print(
         f"Hash: dHash {cfg.hash_size} (perceptual difference hash for pictures) "
@@ -1016,42 +966,39 @@ def print_banner(enable_write: bool, cfg: Config) -> None:
     print(f"Two files match when each hashed frame differs by at most {cfg.threshold} bits.")
     if Image is None:
         print("Pillow is not installed, so pictures are hashed with ffmpeg and this will be slower.")
-    if enable_write:
-        print("After you pick a primary, type YES to move duplicates into ToBeDelete.")
+    print(f"Marked lists are written to {TAG_DUPLICATED}/{MARKED_FILES} and {TAG_NOT_ON_SOURCE}/{MARKED_FILES}.")
+    if relocate:
+        print("Matching files on the Scanned drive will be moved into those folders. Nothing is deleted.")
     else:
-        print("No files will be moved. Pass -enableWrite to relocate duplicates into ToBeDelete.")
+        print("No files will be moved. Pass --relocateFiles to move the marked files on the Scanned drive.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="media_dedup.py",
         description=(
-            "Compare pictures and videos in two directories with a perceptual hash "
-            "and list duplicates. Read only unless -enableWrite is set."
+            "Hash pictures and videos on a Source drive and a Scanned drive. "
+            "Mark duplicates and files missing from Source. "
+            "Move files on the Scanned drive only when --relocateFiles is set."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
-            "  .venv/bin/python media_dedup.py /Volumes/DriveA /Volumes/DriveB\n"
-            "  .venv/bin/python media_dedup.py /Volumes/DriveA /Volumes/DriveB -enableWrite\n"
+            "  python media_dedup.py D:\\Source E:\\Scanned\n"
+            "  python media_dedup.py D:\\Source E:\\Scanned --relocateFiles\n"
             "\n"
-            "ToBeDelete is created inside the directory that is not primary.\n"
-            "The original folder layout is kept under that folder.\n"
-            "Nothing is deleted."
+            "The Source drive is never modified.\n"
+            "Tag_Duplicated and Tag_NotOnSource are created on the Scanned drive.\n"
+            "Each one contains MarkedFiles. Nothing is deleted.\n"
         ),
     )
-    parser.add_argument("directory", nargs=2, type=Path, help="Two directories to compare")
+    parser.add_argument("source", type=Path, help="Master drive. Files here are never moved or deleted.")
+    parser.add_argument("scanned", type=Path, help="Drive to classify and, with --relocateFiles, reorganize.")
     parser.add_argument(
-        "-enableWrite",
+        "--relocateFiles",
         action="store_true",
-        dest="enable_write",
-        help="Move non-primary duplicates into ToBeDelete. Default is read only.",
-    )
-    parser.add_argument(
-        "--primary",
-        type=int,
-        choices=(1, 2),
-        help="Skip the prompt. 1 is the first directory, 2 is the second.",
+        dest="relocate_files",
+        help="Move marked files on the Scanned drive into Tag_Duplicated and Tag_NotOnSource.",
     )
     parser.add_argument(
         "--threshold",
@@ -1086,11 +1033,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=max(2, min(4, os.cpu_count() or 2)),
         help="How many files to hash at once. Default is up to 4.",
     )
-    parser.add_argument(
-        "--include-low-detail",
-        action="store_true",
-        help="Also relocate flat, low-detail matches. They are held back by default.",
-    )
     return parser
 
 
@@ -1121,7 +1063,6 @@ def make_config(args: argparse.Namespace) -> Config:
         samples=args.video_samples,
         threshold=args.threshold,
         mae_max=args.mae,
-        include_low_detail=args.include_low_detail,
         workers=args.workers,
         ffmpeg=find_tool("ffmpeg"),
         ffprobe=find_tool("ffprobe"),
@@ -1129,56 +1070,79 @@ def make_config(args: argparse.Namespace) -> Config:
     )
 
 
+def publish_marks(
+    source: Path,
+    scanned: Path,
+    plan: Plan,
+    outcomes: dict[Path, str],
+) -> None:
+    duplicated = write_marked(source, scanned, TAG_DUPLICATED, plan.duplicated, outcomes)
+    missing = write_marked(source, scanned, TAG_NOT_ON_SOURCE, plan.not_on_source, outcomes)
+    print(f"Marked files: {duplicated}")
+    print(f"Marked files: {missing}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    roots = [validate_root(path) for path in args.directory]
-    if roots[0] == roots[1]:
-        print("The two directories are the same.", file=sys.stderr)
+    source = validate_root(args.source)
+    scanned = validate_root(args.scanned)
+    if source == scanned:
+        print("The Source and Scanned directories are the same.", file=sys.stderr)
         return 1
-    if roots[0].is_relative_to(roots[1]) or roots[1].is_relative_to(roots[0]):
+    if source.is_relative_to(scanned) or scanned.is_relative_to(source):
         print(
-            "Warning: one directory is inside the other. "
-            "A file is assigned to the first directory that contains it.",
+            "Refusing to run when one directory is inside the other. "
+            "That could change the Source drive.",
             file=sys.stderr,
         )
+        return 1
     home = Path.home().resolve()
-    for root in roots:
+    for root in (source, scanned):
         if root == home:
             print(f"Warning: {root} is your home directory.", file=sys.stderr)
 
     cfg = make_config(args)
-    print_banner(args.enable_write, cfg)
-    items = scan_both(roots)
-    if not items:
-        print("No picture or video files found.")
-        return 0
-    for root in roots:
+    print_banner(source, scanned, args.relocate_files, cfg)
+    items = scan_both([source, scanned])
+    for root, label in ((source, "Source"), (scanned, "Scanned")):
         images, videos = count_kinds(items, root)
-        print(f"{root}: {images} pictures, {videos} videos")
-    if any(count_kinds(items, root) == (0, 0) for root in roots):
-        print("One directory has no picture or video files. Nothing to compare.")
-        return 0
+        print(f"{label}: {images} pictures, {videos} videos")
     if any(path.suffix.lower() in VIDEO_EXT for path, _root in items) and not cfg.ffmpeg:
         print("ffmpeg was not found. Videos will be reported as unreadable.", file=sys.stderr)
 
-    started = time.perf_counter()
-    files, errors = hash_all(items, cfg)
-    elapsed = time.perf_counter() - started
-    print(f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, unreadable {len(errors)}.")
-    plans = {root: build_plan(files, root, cfg) for root in roots}
-    primary = choose_primary(roots, plans, args.primary)
-    plan = plans[primary]
-    print_plan(primary, roots, plan, errors, len(files))
-    if not args.enable_write:
+    files: list[MediaFile] = []
+    errors: list[HashError] = []
+    if items:
+        started = time.perf_counter()
+        files, errors = hash_all(items, cfg)
+        elapsed = time.perf_counter() - started
+        print(f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, unreadable {len(errors)}.")
+    else:
+        print("No picture or video files found.")
+
+    plan = build_plan(files, source, scanned, cfg)
+    print_plan(source, scanned, plan, errors)
+    outcomes = {item.source: "planned" for item in plan.duplicated + plan.not_on_source}
+    if not args.relocate_files:
+        publish_marks(source, scanned, plan, outcomes)
         print()
-        print(f"READ ONLY: no files were moved. {len(plan.moves)} file(s) would be relocated.")
-        print("Run the same command with -enableWrite to move them into ToBeDelete.")
+        print(
+            f"No files were moved. {len(plan.duplicated) + len(plan.not_on_source)} "
+            "file(s) are listed in MarkedFiles."
+        )
+        print("Run the same command with --relocateFiles to move them on the Scanned drive.")
         return 0
-    if not plan.moves:
-        print()
-        print("Nothing to relocate.")
-        return 0
-    return commit_moves(plan.moves)
+
+    outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
+    for item in plan.duplicated + plan.not_on_source:
+        outcomes.setdefault(item.source, "planned")
+    publish_marks(source, scanned, plan, outcomes)
+    failed = sum(1 for status in outcomes.values() if status.startswith("failed"))
+    moved = sum(1 for status in outcomes.values() if status == "moved")
+    print()
+    print(f"Relocated {moved} file(s) on the Scanned drive. Failed {failed}.")
+    print("The Source drive was not modified. Nothing was deleted.")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
