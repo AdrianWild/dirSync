@@ -1,3 +1,6 @@
 .venv/
 __pycache__/
 *.pyc
+DirSyncCache.sqlite
+DirSyncCache.sqlite-wal
+DirSyncCache.sqlite-shm

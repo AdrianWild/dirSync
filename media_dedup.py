@@ -21,9 +21,14 @@ Each tag folder gets a MarkedFiles list. Files stay where they are until
 --relocateFiles is set. Relocation only moves files on the Scanned drive.
 Nothing is deleted.
 
+Finished hashes are written immediately to DirSyncCache.sqlite beside this
+script. A later run reuses a saved hash when the file size and modified time
+are unchanged, so those files are not hashed again.
+
 Run:
   python media_dedup.py E:\\Source F:\\Scanned
   python media_dedup.py E:\\Source F:\\Scanned --relocateFiles
+  python media_dedup.py --ui
 """
 
 from __future__ import annotations
@@ -33,12 +38,15 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -109,6 +117,7 @@ MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
 TAG_DUPLICATED = "Tag_Duplicated"
 TAG_NOT_ON_SOURCE = "Tag_NotOnSource"
 MARKED_FILES = "MarkedFiles"
+CACHE_NAME = "DirSyncCache.sqlite"
 TAG_NAMES = frozenset({TAG_DUPLICATED.lower(), TAG_NOT_ON_SOURCE.lower(), "tobedelete"})
 
 SKIP_DIR_NAMES = frozenset({
@@ -561,46 +570,195 @@ def count_kinds(items: list[tuple[Path, Path]], root: Path) -> tuple[int, int]:
     return images, videos
 
 
+def cache_algo(cfg: Config) -> str:
+    return f"dhash{cfg.hash_size}-samples{cfg.samples}"
+
+
+def cache_path() -> Path:
+    return Path(__file__).resolve().parent / CACHE_NAME
+
+
+class HashCache:
+    """Saved hashes beside the script. A matching size and mtime is reused."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS hashes (
+                root TEXT NOT NULL,
+                relpath TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                dhashes TEXT NOT NULL,
+                thumb BLOB NOT NULL,
+                duration REAL,
+                algo TEXT NOT NULL,
+                PRIMARY KEY (root, relpath)
+            )
+            """
+        )
+        self.lock = threading.Lock()
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
+
+    def get(
+        self,
+        root: str,
+        relpath: str,
+        size: int,
+        mtime_ns: int,
+        algo: str,
+    ) -> tuple[str, tuple[str, ...], bytes, float | None] | None:
+        with self.lock:
+            row = self.conn.execute(
+                """
+                SELECT kind, dhashes, thumb, duration
+                FROM hashes
+                WHERE root = ? AND relpath = ? AND size = ? AND mtime_ns = ? AND algo = ?
+                """,
+                (root, relpath, size, mtime_ns, algo),
+            ).fetchone()
+        if row is None:
+            return None
+        kind, dhashes, thumb, duration = row
+        return kind, tuple(part for part in str(dhashes).split(",") if part), bytes(thumb), duration
+
+    def put(
+        self,
+        root: str,
+        relpath: str,
+        size: int,
+        mtime_ns: int,
+        kind: str,
+        dhashes: tuple[str, ...],
+        thumb: bytes,
+        duration: float | None,
+        algo: str,
+    ) -> None:
+        with self.lock:
+            self.conn.execute(
+                """
+                INSERT INTO hashes (
+                    root, relpath, size, mtime_ns, kind, dhashes, thumb, duration, algo
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(root, relpath) DO UPDATE SET
+                    size = excluded.size,
+                    mtime_ns = excluded.mtime_ns,
+                    kind = excluded.kind,
+                    dhashes = excluded.dhashes,
+                    thumb = excluded.thumb,
+                    duration = excluded.duration,
+                    algo = excluded.algo
+                """,
+                (root, relpath, size, mtime_ns, kind, ",".join(dhashes), thumb, duration, algo),
+            )
+
+
 def hash_all(
     items: list[tuple[Path, Path]],
     cfg: Config,
-) -> tuple[list[MediaFile], list[HashError]]:
+    cache: HashCache | None = None,
+    on_progress=None,
+) -> tuple[list[MediaFile], list[HashError], int]:
     files: list[MediaFile] = []
     errors: list[HashError] = []
+    pending: list[tuple[Path, Path, int, int, str, str]] = []
+    algo = cache_algo(cfg)
+    reused = 0
     total = len(items)
-    done = 0
-    lock = threading.Lock()
-    workers = max(1, min(cfg.workers, total))
+    for index, (path, root) in enumerate(items, start=1):
+        try:
+            info = path.stat()
+        except OSError as exc:
+            errors.append(HashError(path, str(exc)[:500]))
+            continue
+        relpath = path.relative_to(root).as_posix()
+        root_key = str(root)
+        hit = None
+        if cache is not None:
+            hit = cache.get(root_key, relpath, info.st_size, getattr(info, "st_mtime_ns", int(info.st_mtime * 1e9)), algo)
+        if hit is None:
+            mtime_ns = getattr(info, "st_mtime_ns", int(info.st_mtime * 1e9))
+            pending.append((path, root, info.st_size, mtime_ns, relpath, root_key))
+            continue
+        kind, dhashes, thumb, duration = hit
+        files.append(MediaFile(path, root, kind, dhashes, thumb, duration, info.st_size))
+        reused += 1
+        if on_progress is not None and (reused == total or reused % 200 == 0):
+            on_progress(reused, total, reused, 0, path.name)
+    fresh_total = len(pending)
+    done = reused
+    if fresh_total:
+        workers = max(1, min(cfg.workers, fresh_total))
+        print(
+            f"Reused {reused} saved hash(es). Hashing {fresh_total} file(s) with {workers} worker(s).",
+            file=sys.stderr,
+        )
+    elif total:
+        print(f"Reused {reused} saved hash(es). No files need a new hash.", file=sys.stderr)
     interactive = sys.stderr.isatty()
-    print(f"Hashing {total} file(s) with {workers} worker(s).", file=sys.stderr)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(hash_one, path, root, cfg) for path, root in items]
+    meta = {
+        path: (size, mtime_ns, relpath, root_key)
+        for path, _root, size, mtime_ns, relpath, root_key in pending
+    }
+    if not pending:
+        if on_progress is not None:
+            on_progress(done, total, reused, 0, "")
+        errors.sort(key=lambda item: str(item.path))
+        return files, errors, reused
+    with ThreadPoolExecutor(max_workers=max(1, min(cfg.workers, fresh_total))) as pool:
+        futures = [pool.submit(hash_one, path, root, cfg) for path, root, *_rest in pending]
         try:
             for future in as_completed(futures):
                 result = future.result()
-                with lock:
-                    done += 1
-                    if interactive or done == total or done % 50 == 0:
-                        name = result.path.name
-                        prefix = "\r" if interactive else ""
-                        end = "" if interactive else "\n"
-                        print(
-                            f"{prefix}Hashed {done}/{total}  {name[:48]:<48}",
-                            end=end,
-                            file=sys.stderr,
-                            flush=True,
-                        )
+                done += 1
+                fresh = done - reused
+                if interactive or done == total or fresh % 25 == 0:
+                    prefix = "\r" if interactive else ""
+                    end = "" if interactive else "\n"
+                    print(
+                        f"{prefix}Hashed {done}/{total}  new {fresh}  saved {reused}  {result.path.name[:40]:<40}",
+                        end=end,
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                if on_progress is not None:
+                    on_progress(done, total, reused, fresh, result.path.name)
                 if isinstance(result, HashError):
                     errors.append(result)
-                else:
-                    files.append(result)
+                    continue
+                files.append(result)
+                if cache is not None and result.path in meta:
+                    size, mtime_ns, relpath, root_key = meta[result.path]
+                    cache.put(
+                        root_key,
+                        relpath,
+                        size,
+                        mtime_ns,
+                        result.kind,
+                        result.dhashes,
+                        result.thumb,
+                        result.duration,
+                        algo,
+                    )
         except KeyboardInterrupt:
             pool.shutdown(cancel_futures=True, wait=False)
             print(file=sys.stderr)
+            print(
+                f"Stopped. {done - reused} new hash(es) are already saved in {cache_path()}.",
+                file=sys.stderr,
+            )
             raise
     print(file=sys.stderr)
     errors.sort(key=lambda item: str(item.path))
-    return files, errors
+    return files, errors, reused
 
 
 def similar(left: MediaFile, right: MediaFile, cfg: Config) -> bool:
@@ -966,6 +1124,8 @@ def print_banner(source: Path, scanned: Path, relocate: bool, cfg: Config) -> No
     print(f"Two files match when each hashed frame differs by at most {cfg.threshold} bits.")
     if Image is None:
         print("Pillow is not installed, so pictures are hashed with ffmpeg and this will be slower.")
+    print(f"Saved hashes: {cache_path()}")
+    print("A file is hashed again only when its size or modified time changed.")
     print(f"Marked lists are written to {TAG_DUPLICATED}/{MARKED_FILES} and {TAG_NOT_ON_SOURCE}/{MARKED_FILES}.")
     if relocate:
         print("Matching files on the Scanned drive will be moved into those folders. Nothing is deleted.")
@@ -986,20 +1146,27 @@ def build_parser() -> argparse.ArgumentParser:
             "examples:\n"
             "  python media_dedup.py D:\\Source E:\\Scanned\n"
             "  python media_dedup.py D:\\Source E:\\Scanned --relocateFiles\n"
+            "  python media_dedup.py --ui\n"
             "\n"
             "The Source drive is never modified.\n"
             "Tag_Duplicated and Tag_NotOnSource are created on the Scanned drive.\n"
             "Each one contains MarkedFiles. Nothing is deleted.\n"
         ),
     )
-    parser.add_argument("source", type=Path, help="Master drive. Files here are never moved or deleted.")
-    parser.add_argument("scanned", type=Path, help="Drive to classify and, with --relocateFiles, reorganize.")
+    parser.add_argument("source", nargs="?", type=Path, help="Master drive. Files here are never moved or deleted.")
+    parser.add_argument("scanned", nargs="?", type=Path, help="Drive to classify and, with --relocateFiles, reorganize.")
     parser.add_argument(
         "--relocateFiles",
         action="store_true",
         dest="relocate_files",
         help="Move marked files on the Scanned drive into Tag_Duplicated and Tag_NotOnSource.",
     )
+    parser.add_argument(
+        "--ui",
+        action="store_true",
+        help="Open a local window in the browser to run the scan and keep the saved hashes.",
+    )
+    parser.add_argument("--port", type=int, default=8765, help="Port for --ui. Default 8765.")
     parser.add_argument(
         "--threshold",
         type=int,
@@ -1082,8 +1249,315 @@ def publish_marks(
     print(f"Marked files: {missing}")
 
 
+PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DirSync</title>
+<style>
+  body { font-family: Georgia, serif; margin: 2rem auto; max-width: 46rem; color: #1c1915; background: #f6f3ec; }
+  h1 { font-weight: normal; margin-bottom: 0.2rem; }
+  p.note { color: #5c564c; }
+  label { display: block; margin-top: 0.8rem; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 0.45rem; font: 1rem Consolas, monospace; }
+  button { margin-top: 1rem; margin-right: 0.5rem; padding: 0.45rem 0.8rem; }
+  .bar { height: 1rem; background: #e4ded2; margin-top: 1rem; }
+  .bar > div { height: 100%; background: #3f6b4e; width: 0; }
+  pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; }
+</style>
+</head>
+<body>
+<h1>DirSync</h1>
+<p class="note">The Source drive is not changed. Hashes are saved as each file finishes, in DirSyncCache.sqlite next to the script. Closing this page does not stop the scan. Closing the command window does, and every hash already saved is kept.</p>
+<label>Source (master)
+  <input id="source" type="text" value="__SOURCE__" placeholder="Source folder">
+</label>
+<label>Scanned
+  <input id="scanned" type="text" value="__SCANNED__" placeholder="Scanned folder">
+</label>
+<button id="start" type="button">Scan and write MarkedFiles</button>
+<button id="move" type="button" disabled>Relocate marked files</button>
+<div class="bar"><div id="fill"></div></div>
+<pre id="log">Ready.</pre>
+<script>
+const log = document.getElementById("log");
+const fill = document.getElementById("fill");
+const move = document.getElementById("move");
+async function tick() {
+  const data = await (await fetch("/api/status")).json();
+  const width = data.total ? Math.round(100 * data.done / data.total) : 0;
+  fill.style.width = width + "%";
+  log.textContent = data.message || "Ready.";
+  move.disabled = !data.can_relocate || data.running;
+  document.getElementById("start").disabled = data.running;
+}
+async function post(url, body) {
+  const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+  const data = await response.json();
+  if (!response.ok) log.textContent = data.error || "Request failed.";
+}
+document.getElementById("start").onclick = () => post("/api/start", {
+  source: document.getElementById("source").value,
+  scanned: document.getElementById("scanned").value
+});
+move.onclick = () => post("/api/relocate", {});
+setInterval(tick, 1000);
+tick();
+</script>
+</body>
+</html>
+"""
+
+
+class UiState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running = False
+        self.can_relocate = False
+        self.done = 0
+        self.total = 0
+        self.message = "Ready."
+        self.plan: Plan | None = None
+        self.source: Path | None = None
+        self.scanned: Path | None = None
+        self.cfg: Config | None = None
+
+    def set(self, **kwargs: object) -> None:
+        with self.lock:
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+    def view(self) -> dict[str, object]:
+        with self.lock:
+            return {
+                "running": self.running,
+                "can_relocate": self.can_relocate and self.plan is not None,
+                "done": self.done,
+                "total": self.total,
+                "message": self.message,
+            }
+
+
+UI = UiState()
+
+
+def format_status(
+    source: Path,
+    scanned: Path,
+    plan: Plan,
+    errors: list[HashError],
+    reused: int,
+    readable: int,
+) -> str:
+    return "\n".join([
+        f"Source: {source}",
+        f"Scanned: {scanned}",
+        f"Readable hashes: {readable}",
+        f"Reused from {cache_path()}: {reused}",
+        f"Duplicates on Scanned: {len(plan.duplicated)}",
+        f"On Scanned but not on Source: {len(plan.not_on_source)}",
+        f"Only on Source: {plan.source_only}",
+        f"Unreadable, left in place: {len(errors)}",
+        f"Lists: {scanned / TAG_DUPLICATED / MARKED_FILES}",
+        f"       {scanned / TAG_NOT_ON_SOURCE / MARKED_FILES}",
+    ])
+
+
+def execute_scan(source: Path, scanned: Path, cfg: Config, relocate: bool) -> int:
+    """Shared by the command line and the browser window."""
+    items = scan_both([source, scanned])
+    for root, label in ((source, "Source"), (scanned, "Scanned")):
+        images, videos = count_kinds(items, root)
+        print(f"{label}: {images} pictures, {videos} videos")
+    if any(path.suffix.lower() in VIDEO_EXT for path, _root in items) and not cfg.ffmpeg:
+        print("ffmpeg was not found. Videos will be reported as unreadable.", file=sys.stderr)
+    files: list[MediaFile] = []
+    errors: list[HashError] = []
+    reused = 0
+    cache = HashCache(cache_path())
+
+    def on_progress(done: int, total: int, reused_count: int, fresh: int, name: str) -> None:
+        UI.set(
+            done=done,
+            total=total,
+            message=(
+                f"Saved hashes stay in {cache.path}\n"
+                f"{done}/{total} checked. Reused {reused_count}. Newly hashed {fresh}.\n"
+                f"Last file: {name}"
+            ),
+        )
+
+    try:
+        if items:
+            UI.set(message="Checking saved hashes, then hashing files that are new or changed.")
+            started = time.perf_counter()
+            files, errors, reused = hash_all(items, cfg, cache, on_progress)
+            elapsed = time.perf_counter() - started
+            print(
+                f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, "
+                f"reused {reused}, unreadable {len(errors)}."
+            )
+            print(f"Hash file: {cache.path}")
+        else:
+            print("No picture or video files found.")
+    finally:
+        cache.close()
+    plan = build_plan(files, source, scanned, cfg)
+    print_plan(source, scanned, plan, errors)
+    outcomes = {item.source: "planned" for item in plan.duplicated + plan.not_on_source}
+    if relocate:
+        outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
+        for item in plan.duplicated + plan.not_on_source:
+            outcomes.setdefault(item.source, "planned")
+    publish_marks(source, scanned, plan, outcomes)
+    summary = format_status(source, scanned, plan, errors, reused, len(files))
+    if relocate:
+        failed = sum(1 for status in outcomes.values() if status.startswith("failed"))
+        moved = sum(1 for status in outcomes.values() if status == "moved")
+        summary += f"\nRelocated {moved} file(s). Failed {failed}."
+        print(summary)
+        UI.set(plan=plan, can_relocate=False, message=summary)
+        print("The Source drive was not modified. Nothing was deleted.")
+        return 1 if failed else 0
+    summary += "\nNo files were moved. Pass --relocateFiles, or use the window button, to move them."
+    print(summary)
+    UI.set(plan=plan, source=source, scanned=scanned, cfg=cfg, can_relocate=True, message=summary)
+    return 0
+
+
+def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, content_type: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/status":
+                body = json.dumps(UI.view()).encode("utf-8")
+                self._send(200, body, "application/json")
+                return
+            def shown(value: str) -> str:
+                return (
+                    value.replace("&", "&amp;")
+                    .replace("<", "&lt;")
+                    .replace(">", "&gt;")
+                    .replace('"', "&quot;")
+                )
+
+            page = PAGE.replace("__SOURCE__", shown(prefill_source)).replace("__SCANNED__", shown(prefill_scanned))
+            self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+
+        def do_POST(self) -> None:  # noqa: N802
+            try:
+                payload = self._read_json()
+            except json.JSONDecodeError:
+                self._send(400, b'{"error":"bad json"}', "application/json")
+                return
+            if self.path == "/api/start":
+                self._start(payload)
+                return
+            if self.path == "/api/relocate":
+                self._relocate()
+                return
+            self._send(404, b'{"error":"not found"}', "application/json")
+
+        def _start(self, payload: dict) -> None:
+            with UI.lock:
+                if UI.running:
+                    self._send(409, b'{"error":"a scan is already running"}', "application/json")
+                    return
+                UI.running = True
+                UI.can_relocate = False
+            try:
+                source = validate_root(Path(str(payload.get("source", ""))))
+                scanned = validate_root(Path(str(payload.get("scanned", ""))))
+            except SystemExit:
+                UI.set(running=False, message="Those folders could not be opened.")
+                self._send(400, b'{"error":"folders could not be opened"}', "application/json")
+                return
+            if source == scanned or source.is_relative_to(scanned) or scanned.is_relative_to(source):
+                UI.set(running=False, message="Source and Scanned must be two separate folders.")
+                self._send(400, b'{"error":"choose two separate folders"}', "application/json")
+                return
+            cfg = make_config(argparse.Namespace(
+                hash_size=16, video_samples=4, threshold=8, mae=15, workers=max(2, min(4, os.cpu_count() or 2)),
+            ))
+            UI.set(source=source, scanned=scanned, cfg=cfg, done=0, total=0, message="Starting the scan.")
+
+            def work() -> None:
+                try:
+                    execute_scan(source, scanned, cfg, False)
+                except Exception as exc:
+                    UI.set(message=f"Stopped: {exc}")
+                finally:
+                    UI.set(running=False)
+
+            threading.Thread(target=work, daemon=True).start()
+            self._send(200, b'{"ok":true}', "application/json")
+
+        def _relocate(self) -> None:
+            with UI.lock:
+                if UI.running or UI.plan is None or UI.source is None or UI.scanned is None or UI.cfg is None:
+                    self._send(409, b'{"error":"scan first"}', "application/json")
+                    return
+                plan = UI.plan
+                source = UI.source
+                scanned = UI.scanned
+                UI.running = True
+                UI.can_relocate = False
+
+            def work() -> None:
+                try:
+                    UI.set(message="Moving marked files on the Scanned drive.")
+                    outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
+                    publish_marks(source, scanned, plan, outcomes)
+                    failed = sum(1 for status in outcomes.values() if str(status).startswith("failed"))
+                    moved = sum(1 for status in outcomes.values() if status == "moved")
+                    UI.set(message=f"Relocated {moved} file(s). Failed {failed}. Nothing was deleted.")
+                except Exception as exc:
+                    UI.set(message=f"Stopped: {exc}")
+                finally:
+                    UI.set(running=False)
+
+            threading.Thread(target=work, daemon=True).start()
+            self._send(200, b'{"ok":true}', "application/json")
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"DirSync window: {url}")
+    print("Leave this command running. Finished hashes are already in the cache file.")
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nWindow closed.", file=sys.stderr)
+        return 130
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.ui:
+        return serve_ui(
+            args.port,
+            str(args.source) if args.source is not None else "",
+            str(args.scanned) if args.scanned is not None else "",
+        )
+    if args.source is None or args.scanned is None:
+        print("Pass the Source directory and the Scanned directory, or run with --ui.", file=sys.stderr)
+        return 1
     source = validate_root(args.source)
     scanned = validate_root(args.scanned)
     if source == scanned:
@@ -1103,46 +1577,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = make_config(args)
     print_banner(source, scanned, args.relocate_files, cfg)
-    items = scan_both([source, scanned])
-    for root, label in ((source, "Source"), (scanned, "Scanned")):
-        images, videos = count_kinds(items, root)
-        print(f"{label}: {images} pictures, {videos} videos")
-    if any(path.suffix.lower() in VIDEO_EXT for path, _root in items) and not cfg.ffmpeg:
-        print("ffmpeg was not found. Videos will be reported as unreadable.", file=sys.stderr)
-
-    files: list[MediaFile] = []
-    errors: list[HashError] = []
-    if items:
-        started = time.perf_counter()
-        files, errors = hash_all(items, cfg)
-        elapsed = time.perf_counter() - started
-        print(f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, unreadable {len(errors)}.")
-    else:
-        print("No picture or video files found.")
-
-    plan = build_plan(files, source, scanned, cfg)
-    print_plan(source, scanned, plan, errors)
-    outcomes = {item.source: "planned" for item in plan.duplicated + plan.not_on_source}
-    if not args.relocate_files:
-        publish_marks(source, scanned, plan, outcomes)
-        print()
-        print(
-            f"No files were moved. {len(plan.duplicated) + len(plan.not_on_source)} "
-            "file(s) are listed in MarkedFiles."
-        )
-        print("Run the same command with --relocateFiles to move them on the Scanned drive.")
-        return 0
-
-    outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
-    for item in plan.duplicated + plan.not_on_source:
-        outcomes.setdefault(item.source, "planned")
-    publish_marks(source, scanned, plan, outcomes)
-    failed = sum(1 for status in outcomes.values() if status.startswith("failed"))
-    moved = sum(1 for status in outcomes.values() if status == "moved")
-    print()
-    print(f"Relocated {moved} file(s) on the Scanned drive. Failed {failed}.")
-    print("The Source drive was not modified. Nothing was deleted.")
-    return 1 if failed else 0
+    return execute_scan(source, scanned, cfg, args.relocate_files)
 
 
 if __name__ == "__main__":
