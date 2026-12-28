@@ -42,11 +42,37 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+
+def _reexec_with_project_venv() -> None:
+    """Run under the project venv when `python3 media_dedup.py` has no Pillow.
+
+    The venv Python is a symlink to the same MacPorts interpreter, so compare
+    sys.prefix with the venv directory rather than the resolved binary.
+    """
+    if os.environ.get("DIRSYNC_VENV") == "1":
+        return
+    venv_root = Path(__file__).resolve().parent / ".venv"
+    venv_python = venv_root / "bin" / "python"
+    if not venv_python.is_file():
+        return
+    try:
+        if Path(sys.prefix).resolve() == venv_root.resolve():
+            return
+    except OSError:
+        return
+    os.environ["DIRSYNC_VENV"] = "1"
+    os.execv(str(venv_python), [str(venv_python), *sys.argv])
+
+
 try:
     from PIL import Image, ImageOps
-except ImportError:  # Pillow is the fast path. ffmpeg covers pictures if it is missing.
-    Image = None
-    ImageOps = None
+except ImportError:
+    _reexec_with_project_venv()
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:  # Pillow is the fast path. ffmpeg covers pictures if it is missing.
+        Image = None
+        ImageOps = None
 
 if Image is not None:
     # Panoramas and scans can exceed Pillow's default pixel cap. Still capped.
