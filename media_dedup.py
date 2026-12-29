@@ -25,6 +25,11 @@ Finished hashes are written immediately to DirSyncCache.sqlite beside this
 script. A later run reuses a saved hash when the file size and modified time
 are unchanged, so those files are not hashed again.
 
+On startup the script installs missing Python packages for the interpreter
+that launched it. Pillow is installed when pictures cannot be read. If
+ffmpeg is not already on the command path, imageio-ffmpeg is installed and
+supplies a matching ffmpeg for Windows, macOS, or Linux.
+
 Run:
   python media_dedup.py E:\\Source F:\\Scanned
   python media_dedup.py E:\\Source F:\\Scanned --relocateFiles
@@ -200,7 +205,86 @@ def find_tool(name: str) -> str | None:
     candidate = Path.home() / ".local" / "bin" / name
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return str(candidate)
+    exe = name + ".exe"
+    beside = Path(__file__).resolve().parent / ".tools" / exe
+    if beside.is_file() and os.access(beside, os.X_OK):
+        return str(beside)
     return None
+
+
+def bundled_ffmpeg() -> str | None:
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        return None
+    try:
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+    if exe and os.path.isfile(exe):
+        return exe
+    return None
+
+
+def find_ffmpeg() -> str | None:
+    found = find_tool("ffmpeg")
+    if found:
+        return found
+    return bundled_ffmpeg()
+
+
+def _module_available(name: str) -> bool:
+    try:
+        __import__(name)
+    except ImportError:
+        return False
+    return True
+
+
+def ensure_requirements() -> None:
+    """Install Pillow, and ffmpeg support when the system has no ffmpeg.
+
+    pip chooses the wheel for the Python that launched the script, so the
+    same command covers Windows, macOS, and Linux.
+    """
+    pillow_ok = _module_available("PIL")
+    ffmpeg_ok = find_tool("ffmpeg") is not None or bundled_ffmpeg() is not None
+    if pillow_ok and ffmpeg_ok:
+        return
+    if os.environ.get("DIRSYNC_BOOTSTRAP") == "1":
+        print("DirSync could not install its requirements for this Python.", file=sys.stderr)
+        print(f"Python: {sys.executable}", file=sys.stderr)
+        req = Path(__file__).resolve().parent / "requirements.txt"
+        print(f"Try: {sys.executable} -m pip install -r {req}", file=sys.stderr)
+        raise SystemExit(1)
+    if not pillow_ok:
+        _reexec_with_project_venv()
+        pillow_ok = _module_available("PIL")
+        ffmpeg_ok = find_tool("ffmpeg") is not None or bundled_ffmpeg() is not None
+        if pillow_ok and ffmpeg_ok:
+            return
+    wanted: list[str] = []
+    if not pillow_ok:
+        wanted.append("Pillow>=10")
+    if not ffmpeg_ok:
+        wanted.append("imageio-ffmpeg>=0.5")
+    print(f"Installing {', '.join(wanted)} for {sys.executable}", flush=True)
+    failed: list[str] = []
+    for package in wanted:
+        attempts = [
+            [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", package],
+            [sys.executable, "-m", "pip", "install", "--user", "--disable-pip-version-check", package],
+        ]
+        if not any(subprocess.run(command).returncode == 0 for command in attempts):
+            failed.append(package)
+    if "Pillow>=10" in failed:
+        print("Pillow did not install, so picture hashing will be slower.", file=sys.stderr)
+    if "imageio-ffmpeg>=0.5" in failed:
+        print("ffmpeg support did not install. Videos will be reported as unreadable.", file=sys.stderr)
+    if failed and len(failed) == len(wanted):
+        raise SystemExit(1)
+    os.environ["DIRSYNC_BOOTSTRAP"] = "1"
+    os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 def bits_to_hex(bits: list[int]) -> str:
@@ -1231,7 +1315,7 @@ def make_config(args: argparse.Namespace) -> Config:
         threshold=args.threshold,
         mae_max=args.mae,
         workers=args.workers,
-        ffmpeg=find_tool("ffmpeg"),
+        ffmpeg=find_ffmpeg(),
         ffprobe=find_tool("ffprobe"),
         sips=sips if os.path.isfile(sips) and os.access(sips, os.X_OK) else None,
     )
@@ -1549,6 +1633,7 @@ def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    ensure_requirements()
     if args.ui:
         return serve_ui(
             args.port,
