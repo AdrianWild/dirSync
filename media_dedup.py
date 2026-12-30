@@ -1469,6 +1469,8 @@ PAGE = """<!DOCTYPE html>
   .bar.running { background: #3f6b4e; color: #f6f3ec; }
   .bar > div { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255,255,255,0.28); }
   .bar > span { position: relative; z-index: 1; display: block; line-height: 2rem; padding: 0 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar.has-eta > #action { padding-right: 8.5rem; }
+  #eta { position: absolute; right: 0.7rem; top: 0; z-index: 2; line-height: 2rem; }
   pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; max-height: 24rem; overflow: auto; }
 </style>
 </head>
@@ -1484,20 +1486,23 @@ PAGE = """<!DOCTYPE html>
 <button id="start" type="button">Scan and write MarkedFiles</button>
 <button id="stop" type="button" disabled>Stop</button>
 <button id="move" type="button" disabled>Relocate marked files</button>
-<div class="bar" id="bar"><div id="fill"></div><span id="action">Ready</span></div>
+<div class="bar" id="bar"><div id="fill"></div><span id="action">Ready</span><span id="eta"></span></div>
 <pre id="log">Ready.</pre>
 <script>
 const log = document.getElementById("log");
 const fill = document.getElementById("fill");
 const bar = document.getElementById("bar");
 const action = document.getElementById("action");
+const eta = document.getElementById("eta");
 const move = document.getElementById("move");
 const stop = document.getElementById("stop");
 let slide = 0;
 async function tick() {
   const data = await (await fetch("/api/status")).json();
   action.textContent = data.action || "Ready";
+  eta.textContent = data.eta || "";
   bar.classList.toggle("running", !!data.running);
+  bar.classList.toggle("has-eta", !!data.eta);
   if (data.total) {
     fill.style.width = Math.round(100 * data.done / data.total) + "%";
     fill.style.marginLeft = "0";
@@ -1532,6 +1537,136 @@ tick();
 </body>
 </html>
 """
+
+
+def task_name(action: str) -> str:
+    """Stable name for one bar step, so a new step starts a new estimate."""
+    first = action.split(".", 1)[0].strip().lower()
+    for name in (
+        "looking through source",
+        "looking through scanned",
+        "looking through",
+        "checking saved hashes",
+        "hashing",
+        "comparing",
+        "moving",
+    ):
+        if first.startswith(name):
+            return name
+    return first
+
+
+def format_eta(seconds: float) -> str:
+    """Coarse remaining time: ETA 10 Min, ETA 1 Hr, ETA 1 Hr 30 Min."""
+    if seconds < 45:
+        return "ETA < 1 Min"
+    minutes = seconds / 60.0
+    if minutes < 10:
+        return f"ETA {max(1, int(round(minutes)))} Min"
+    if minutes < 60:
+        shown = max(10, int(minutes / 5.0 + 0.5) * 5)
+        if shown >= 60:
+            return "ETA 1 Hr"
+        return f"ETA {shown} Min"
+    hours = int(minutes // 60)
+    rem = minutes - hours * 60
+    if hours >= 48:
+        days = max(2, int(round(hours / 24.0)))
+        return f"ETA {days} Days"
+    if rem >= 45:
+        hours += 1
+        rem = 0
+        if hours >= 48:
+            return "ETA 2 Days"
+    elif rem >= 15:
+        rem = 30
+    else:
+        rem = 0
+    if rem:
+        return f"ETA {hours} Hr {rem} Min"
+    return f"ETA {hours} Hr"
+
+
+def blended_rate(
+    origin: tuple[float, int],
+    samples: list[tuple[float, int]],
+    done: int,
+    now: float,
+) -> float | None:
+    """Items per second, averaged across the whole step, the last minute, and the last 15 seconds."""
+    start_t, start_d = origin
+    rates: list[float] = []
+    long_span = now - start_t
+    long_delta = done - start_d
+    if long_span >= 2 and long_delta >= 1:
+        rates.append(long_delta / long_span)
+    for window, minimum in ((15.0, 8.0), (60.0, 25.0)):
+        if long_span < window:
+            continue
+        target = now - window
+        anchor_t, anchor_d = start_t, start_d
+        for stamp, count in samples:
+            if stamp <= target:
+                anchor_t, anchor_d = stamp, count
+            else:
+                break
+        span = now - anchor_t
+        delta = done - anchor_d
+        if span >= minimum and delta >= 1:
+            rates.append(delta / span)
+    if not rates:
+        return None
+    return sum(rates) / len(rates)
+
+
+class ThroughputEta:
+    """Remaining time from the average of a few throughput windows."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase = ""
+        self.total = 0
+        self.origin: tuple[float, int] | None = None
+        self.samples: list[tuple[float, int]] = []
+
+    def observe(self, phase: str, done: int, total: int, now: float) -> None:
+        if (
+            phase != self.phase
+            or total != self.total
+            or (self.origin is not None and done < self.origin[1])
+        ):
+            self.phase = phase
+            self.total = total
+            self.origin = None
+            self.samples = []
+        if total <= 0 or done >= total:
+            return
+        if self.origin is None:
+            self.origin = (now, done)
+            self.samples = [(now, done)]
+            return
+        if now - self.samples[-1][0] >= 0.5:
+            self.samples.append((now, done))
+            cutoff = now - 180.0
+            if self.samples[0][0] < cutoff:
+                self.samples = [item for item in self.samples if item[0] >= cutoff]
+
+    def label(self, phase: str, done: int, total: int, now: float) -> str:
+        if (
+            self.origin is None
+            or phase != self.phase
+            or total != self.total
+            or total <= 0
+            or done >= total
+            or done <= self.origin[1]
+        ):
+            return ""
+        rate = blended_rate(self.origin, self.samples, done, now)
+        if rate is None or rate <= 0:
+            return ""
+        return format_eta((total - done) / rate)
 
 
 def action_from_status(status: str) -> str:
@@ -1589,6 +1724,7 @@ class UiState:
         self.source: Path | None = None
         self.scanned: Path | None = None
         self.cfg: Config | None = None
+        self.eta = ThroughputEta()
 
     def set(self, **kwargs: object) -> None:
         with self.lock:
@@ -1622,6 +1758,7 @@ class UiState:
                 self.done = done
             if total is not None:
                 self.total = total
+            self.eta.observe(task_name(self.action), self.done, self.total, time.monotonic())
 
     def request_stop(self) -> bool:
         with self.lock:
@@ -1640,6 +1777,9 @@ class UiState:
                 body = "\n".join(reversed(self.lines))
             else:
                 body = self.message
+            eta = ""
+            if self.running and not self.cancel.is_set():
+                eta = self.eta.label(task_name(self.action), self.done, self.total, time.monotonic())
             return {
                 "running": self.running,
                 "stopping": self.cancel.is_set(),
@@ -1647,6 +1787,7 @@ class UiState:
                 "done": self.done,
                 "total": self.total,
                 "action": self.action,
+                "eta": eta,
                 "message": body,
             }
 
@@ -1831,6 +1972,7 @@ def try_begin_scan(source_text: str, scanned_text: str) -> str | None:
         UI.cfg = cfg
         UI.action = "Looking through folders"
         UI.message = "Starting the scan.\nLooking through the folders for pictures and videos."
+        UI.eta.reset()
 
     def work() -> None:
         try:
@@ -1855,6 +1997,7 @@ def try_begin_relocate() -> str | None:
         UI.can_relocate = False
         UI.cancel.clear()
         UI.lines.clear()
+        UI.eta.reset()
 
     def work() -> None:
         try:
@@ -1896,7 +2039,7 @@ def desktop_available() -> bool:
 def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     """Open a desktop window. Return None when this Python has no working Tk."""
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog, font as tkfont, ttk
 
     try:
         root = tk.Tk()
@@ -1952,7 +2095,16 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     move.state(["disabled"])
     bar = tk.Canvas(frame, height=32, highlightthickness=0, bg="#e4ded2")
     bar.pack(fill="x")
-    paint = {"action": "Ready", "done": 0, "total": 0, "running": False, "slide": 0}
+    bar_font = tkfont.Font(root, font=("", 11))
+    paint = {"action": "Ready", "eta": "", "done": 0, "total": 0, "running": False, "slide": 0}
+
+    def fit_label(text: str, limit: int) -> str:
+        if bar_font.measure(text) <= limit:
+            return text
+        trimmed = text
+        while trimmed and bar_font.measure(trimmed + "…") > limit:
+            trimmed = trimmed[:-1]
+        return trimmed + "…" if trimmed else ""
 
     def draw_bar(_event: object = None) -> None:
         width = max(bar.winfo_width(), 1)
@@ -1973,9 +2125,14 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
             slide = int(paint["slide"]) % (width + chunk)
             bar.create_rectangle(max(0, slide - chunk), 0, min(width, slide), height, fill="#d7ebe0", outline="")
             paint["slide"] = slide + max(24, width // 10)
-        label = str(paint["action"])
-        bar.create_text(11, height / 2 + 1, text=label, anchor="w", fill="#10281c", font=("", 11))
-        bar.create_text(10, height / 2, text=label, anchor="w", fill=ink, font=("", 11))
+        eta = str(paint.get("eta") or "")
+        eta_width = bar_font.measure(eta) + 18 if eta else 0
+        label = fit_label(str(paint["action"]), max(24, width - 12 - eta_width))
+        bar.create_text(11, height / 2 + 1, text=label, anchor="w", fill="#10281c", font=bar_font)
+        bar.create_text(10, height / 2, text=label, anchor="w", fill=ink, font=bar_font)
+        if eta:
+            bar.create_text(width - 9, height / 2 + 1, text=eta, anchor="e", fill="#10281c", font=bar_font)
+            bar.create_text(width - 10, height / 2, text=eta, anchor="e", fill=ink, font=bar_font)
 
     bar.bind("<Configure>", draw_bar)
     log = tk.Text(frame, height=14, wrap="word", state="disabled")
@@ -2016,6 +2173,7 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         done = int(view["done"] or 0)
         running = bool(view["running"])
         paint["action"] = str(view.get("action") or "Ready")
+        paint["eta"] = str(view.get("eta") or "")
         paint["done"] = done
         paint["total"] = total
         paint["running"] = running
