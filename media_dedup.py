@@ -30,7 +30,7 @@ that launched it. Pillow is installed when pictures cannot be read. If
 ffmpeg is not already on the command path, imageio-ffmpeg is installed and
 supplies a matching ffmpeg for Windows, macOS, or Linux.
 
-Run:
+Run with no folders to open the window:
   py media_dedup.py
   python media_dedup.py E:\\Source F:\\Scanned
   python media_dedup.py E:\\Source F:\\Scanned --relocateFiles
@@ -50,6 +50,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import defaultdict
@@ -579,22 +580,28 @@ def hash_one(path: Path, root: Path, cfg: Config) -> MediaFile | HashError:
         return HashError(path, str(exc)[:500])
 
 
-def validate_root(raw: Path) -> Path:
+def check_root(raw: Path) -> Path:
     try:
         resolved = raw.expanduser().resolve(strict=True)
-    except FileNotFoundError:
-        print(f"Directory does not exist: {raw}", file=sys.stderr)
-        raise SystemExit(1)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Directory does not exist: {raw}") from exc
+    except OSError as exc:
+        raise ValueError(f"Directory could not be opened: {raw} ({exc})") from exc
     if not resolved.is_dir():
-        print(f"Not a directory: {resolved}", file=sys.stderr)
-        raise SystemExit(1)
+        raise ValueError(f"Not a directory: {resolved}")
     if str(resolved).lower() in FORBIDDEN_ROOTS:
-        print(
-            f"Refusing to scan {resolved}. Pass a folder on the drive, not a system directory.",
-            file=sys.stderr,
+        raise ValueError(
+            f"Refusing to scan {resolved}. Pass a folder on the drive, not a system directory."
         )
-        raise SystemExit(1)
     return resolved
+
+
+def validate_root(raw: Path) -> Path:
+    try:
+        return check_root(raw)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        raise SystemExit(1) from exc
 
 
 def walk_media(root: Path) -> list[Path]:
@@ -1228,9 +1235,9 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
+            "  py media_dedup.py\n"
             "  python media_dedup.py D:\\Source E:\\Scanned\n"
             "  python media_dedup.py D:\\Source E:\\Scanned --relocateFiles\n"
-            "  python media_dedup.py --ui\n"
             "\n"
             "The Source drive is never modified.\n"
             "Tag_Duplicated and Tag_NotOnSource are created on the Scanned drive.\n"
@@ -1248,7 +1255,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ui",
         action="store_true",
-        help="Open a local window in the browser to run the scan and keep the saved hashes.",
+        help="Open the DirSync window. This also happens when the folders are left out.",
     )
     parser.add_argument("--port", type=int, default=8765, help="Port for --ui. Default 8765.")
     parser.add_argument(
@@ -1509,7 +1516,225 @@ def execute_scan(source: Path, scanned: Path, cfg: Config, relocate: bool) -> in
     return 0
 
 
-def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
+def folder_pair(source_text: str, scanned_text: str) -> tuple[Path, Path]:
+    def one(text: str, label: str) -> Path:
+        cleaned = text.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+            cleaned = cleaned[1:-1].strip()
+        if not cleaned:
+            raise ValueError(f"Choose the {label} folder.")
+        try:
+            return check_root(Path(cleaned))
+        except ValueError as exc:
+            raise ValueError(f"{label}: {exc}") from exc
+
+    source = one(source_text, "Source")
+    scanned = one(scanned_text, "Scanned")
+    if source == scanned or source.is_relative_to(scanned) or scanned.is_relative_to(source):
+        raise ValueError(
+            "Source and Scanned must be two separate folders. Neither folder may contain the other."
+        )
+    return source, scanned
+
+
+def try_begin_scan(source_text: str, scanned_text: str) -> str | None:
+    """Start a scan on a background thread. Return an error message, or None when it started."""
+    with UI.lock:
+        if UI.running:
+            return "A scan is already running."
+        UI.running = True
+        UI.can_relocate = False
+    try:
+        source, scanned = folder_pair(source_text, scanned_text)
+    except ValueError as exc:
+        UI.set(running=False, message=str(exc))
+        return str(exc)
+    cfg = make_config(argparse.Namespace(
+        hash_size=16,
+        video_samples=4,
+        threshold=8,
+        mae=15,
+        workers=max(2, min(4, os.cpu_count() or 2)),
+    ))
+    UI.set(
+        source=source,
+        scanned=scanned,
+        cfg=cfg,
+        plan=None,
+        done=0,
+        total=0,
+        can_relocate=False,
+        message="Starting the scan.",
+    )
+
+    def work() -> None:
+        try:
+            execute_scan(source, scanned, cfg, False)
+        except Exception as exc:
+            UI.set(message=f"Stopped: {exc}")
+        finally:
+            UI.set(running=False)
+
+    threading.Thread(target=work, name="dirsync-scan", daemon=True).start()
+    return None
+
+
+def try_begin_relocate() -> str | None:
+    with UI.lock:
+        if UI.running or UI.plan is None or UI.source is None or UI.scanned is None:
+            return "Scan first."
+        plan = UI.plan
+        source = UI.source
+        scanned = UI.scanned
+        UI.running = True
+        UI.can_relocate = False
+
+    def work() -> None:
+        try:
+            UI.set(message="Moving marked files on the Scanned drive.")
+            outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
+            publish_marks(source, scanned, plan, outcomes)
+            failed = sum(1 for status in outcomes.values() if str(status).startswith("failed"))
+            moved = sum(1 for status in outcomes.values() if status == "moved")
+            UI.set(message=f"Relocated {moved} file(s). Failed {failed}. Nothing was deleted.")
+        except Exception as exc:
+            UI.set(message=f"Stopped: {exc}")
+        finally:
+            UI.set(running=False)
+
+    threading.Thread(target=work, name="dirsync-relocate", daemon=True).start()
+    return None
+
+
+def desktop_available() -> bool:
+    try:
+        import tkinter  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
+    """Open a desktop window. Return None when this Python has no working Tk."""
+    import tkinter as tk
+    from tkinter import filedialog, ttk
+
+    try:
+        root = tk.Tk()
+    except Exception as exc:
+        print(f"Desktop window is not available ({exc}).", file=sys.stderr)
+        return None
+    root.title("DirSync")
+    root.minsize(640, 480)
+
+    source_var = tk.StringVar(value=prefill_source)
+    scanned_var = tk.StringVar(value=prefill_scanned)
+    frame = ttk.Frame(root, padding=16)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(
+        frame,
+        wraplength=600,
+        text=(
+            "The Source drive is not changed. Hashes are saved as each file finishes, "
+            "in DirSyncCache.sqlite next to this script. Closing this window stops the scan. "
+            "Hashes already saved are kept."
+        ),
+    ).pack(anchor="w")
+
+    def add_row(label: str, variable: tk.StringVar) -> None:
+        ttk.Label(frame, text=label).pack(anchor="w", pady=(12, 0))
+        line = ttk.Frame(frame)
+        line.pack(fill="x")
+        ttk.Entry(line, textvariable=variable).pack(side="left", fill="x", expand=True)
+
+        def browse() -> None:
+            current = variable.get().strip()
+            kwargs: dict[str, object] = {"parent": root}
+            if current and Path(current).is_dir():
+                kwargs["initialdir"] = current
+            chosen = filedialog.askdirectory(**kwargs)
+            if chosen:
+                variable.set(chosen)
+
+        ttk.Button(line, text="Browse", command=browse).pack(side="left", padx=(8, 0))
+
+    add_row("Source (master)", source_var)
+    add_row("Scanned", scanned_var)
+
+    buttons = ttk.Frame(frame)
+    buttons.pack(anchor="w", pady=12)
+    start = ttk.Button(buttons, text="Scan and write MarkedFiles")
+    start.pack(side="left")
+    move = ttk.Button(buttons, text="Relocate marked files")
+    move.pack(side="left", padx=(8, 0))
+    move.state(["disabled"])
+    progress = ttk.Progressbar(frame, mode="determinate", maximum=1)
+    progress.pack(fill="x")
+    log = tk.Text(frame, height=14, wrap="word", state="disabled")
+    log.pack(fill="both", expand=True, pady=(12, 0))
+    shown = {"text": ""}
+
+    def show(text: str) -> None:
+        if text == shown["text"]:
+            return
+        shown["text"] = text
+        log.configure(state="normal")
+        log.delete("1.0", "end")
+        log.insert("end", text)
+        log.configure(state="disabled")
+
+    def on_start() -> None:
+        error = try_begin_scan(source_var.get(), scanned_var.get())
+        if error:
+            show(error)
+
+    def on_move() -> None:
+        error = try_begin_relocate()
+        if error:
+            show(error)
+
+    start.configure(command=on_start)
+    move.configure(command=on_move)
+
+    def poll() -> None:
+        view = UI.view()
+        total = int(view["total"] or 0)
+        done = int(view["done"] or 0)
+        if total > 0:
+            progress.configure(maximum=total, value=min(done, total))
+        else:
+            progress.configure(maximum=1, value=0)
+        show(str(view["message"] or "Ready."))
+        if view["running"]:
+            start.state(["disabled"])
+            move.state(["disabled"])
+        else:
+            start.state(["!disabled"])
+            if view["can_relocate"]:
+                move.state(["!disabled"])
+            else:
+                move.state(["disabled"])
+        root.after(400, poll)
+
+    UI.set(message="Ready. Choose the Source folder and the Scanned folder.")
+    show("Ready. Choose the Source folder and the Scanned folder.")
+    root.after(400, poll)
+    root.lift()
+    root.attributes("-topmost", True)
+    root.after(500, lambda: root.attributes("-topmost", False))
+    root.focus_force()
+    print("DirSync window is open.")
+    print("Leave this command running. Closing the window stops the scan. Hashes already saved are kept.")
+    print(f"Saved hashes: {cache_path()}")
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        print("\nWindow closed.", file=sys.stderr)
+        return 130
+    return 0
+
+
+def make_handler(prefill_source: str, prefill_scanned: str) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: object) -> None:
             return
@@ -1558,74 +1783,106 @@ def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
             self._send(404, b'{"error":"not found"}', "application/json")
 
         def _start(self, payload: dict) -> None:
-            with UI.lock:
-                if UI.running:
-                    self._send(409, b'{"error":"a scan is already running"}', "application/json")
-                    return
-                UI.running = True
-                UI.can_relocate = False
-            try:
-                source = validate_root(Path(str(payload.get("source", ""))))
-                scanned = validate_root(Path(str(payload.get("scanned", ""))))
-            except SystemExit:
-                UI.set(running=False, message="Those folders could not be opened.")
-                self._send(400, b'{"error":"folders could not be opened"}', "application/json")
+            error = try_begin_scan(str(payload.get("source", "")), str(payload.get("scanned", "")))
+            if error == "A scan is already running.":
+                self._send(409, json.dumps({"error": error}).encode("utf-8"), "application/json")
                 return
-            if source == scanned or source.is_relative_to(scanned) or scanned.is_relative_to(source):
-                UI.set(running=False, message="Source and Scanned must be two separate folders.")
-                self._send(400, b'{"error":"choose two separate folders"}', "application/json")
+            if error:
+                self._send(400, json.dumps({"error": error}).encode("utf-8"), "application/json")
                 return
-            cfg = make_config(argparse.Namespace(
-                hash_size=16, video_samples=4, threshold=8, mae=15, workers=max(2, min(4, os.cpu_count() or 2)),
-            ))
-            UI.set(source=source, scanned=scanned, cfg=cfg, done=0, total=0, message="Starting the scan.")
-
-            def work() -> None:
-                try:
-                    execute_scan(source, scanned, cfg, False)
-                except Exception as exc:
-                    UI.set(message=f"Stopped: {exc}")
-                finally:
-                    UI.set(running=False)
-
-            threading.Thread(target=work, daemon=True).start()
             self._send(200, b'{"ok":true}', "application/json")
 
         def _relocate(self) -> None:
-            with UI.lock:
-                if UI.running or UI.plan is None or UI.source is None or UI.scanned is None or UI.cfg is None:
-                    self._send(409, b'{"error":"scan first"}', "application/json")
-                    return
-                plan = UI.plan
-                source = UI.source
-                scanned = UI.scanned
-                UI.running = True
-                UI.can_relocate = False
-
-            def work() -> None:
-                try:
-                    UI.set(message="Moving marked files on the Scanned drive.")
-                    outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
-                    publish_marks(source, scanned, plan, outcomes)
-                    failed = sum(1 for status in outcomes.values() if str(status).startswith("failed"))
-                    moved = sum(1 for status in outcomes.values() if status == "moved")
-                    UI.set(message=f"Relocated {moved} file(s). Failed {failed}. Nothing was deleted.")
-                except Exception as exc:
-                    UI.set(message=f"Stopped: {exc}")
-                finally:
-                    UI.set(running=False)
-
-            threading.Thread(target=work, daemon=True).start()
+            error = try_begin_relocate()
+            if error:
+                self._send(409, json.dumps({"error": error}).encode("utf-8"), "application/json")
+                return
             self._send(200, b'{"ok":true}', "application/json")
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
-    print(f"DirSync window: {url}")
-    print("Leave this command running. Finished hashes are already in the cache file.")
-    webbrowser.open(url)
+    return Handler
+
+
+class LocalServer(ThreadingHTTPServer):
+    # SO_REUSEADDR on Windows can let a second process steal the same port.
+    if sys.platform != "win32":
+        allow_reuse_address = True
+
+
+def stop_servers(servers: list[ThreadingHTTPServer]) -> None:
+    for item in servers:
+        threading.Thread(target=item.shutdown, daemon=True).start()
+    for item in servers:
+        try:
+            item.server_close()
+        except OSError:
+            pass
+
+
+def open_window_servers(
+    port: int,
+    prefill_source: str,
+    prefill_scanned: str,
+) -> list[ThreadingHTTPServer]:
+    handler = make_handler(prefill_source, prefill_scanned)
+    primary = LocalServer(("127.0.0.1", port), handler)
+    servers: list[ThreadingHTTPServer] = [primary]
     try:
-        server.serve_forever()
+        servers.append(LocalServer(("::1", primary.server_address[1]), handler))
+    except OSError:
+        pass
+    for item in servers:
+        threading.Thread(target=item.serve_forever, name="dirsync-ui", daemon=True).start()
+    return servers
+
+
+def wait_for_page(url: str, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=0.5) as response:
+                if response.status == 200 and b"DirSync" in response.read(4000):
+                    return True
+        except Exception:
+            time.sleep(0.05)
+    return False
+
+
+def launch_browser(url: str) -> None:
+    # Windows `start "http://..."` treats the quoted URL as a window title and
+    # opens a blank console. startfile hands the address to the real browser.
+    startfile = getattr(os, "startfile", None)
+    if startfile is not None:
+        try:
+            startfile(url)
+            return
+        except OSError:
+            subprocess.Popen(["cmd", "/c", "start", "", url])
+            return
+    webbrowser.open(url)
+
+
+def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
+    try:
+        servers = open_window_servers(port, prefill_source, prefill_scanned)
+    except OSError as exc:
+        print(f"Could not open the window on port {port}: {exc}", file=sys.stderr)
+        print("Close the other DirSync window, or run: py media_dedup.py --port 8766", file=sys.stderr)
+        return 1
+    url = f"http://127.0.0.1:{servers[0].server_address[1]}/"
+    if not wait_for_page(url):
+        stop_servers(servers)
+        print(f"DirSync did not answer at {url}", file=sys.stderr)
+        return 1
+    print(f"DirSync is at {url}")
+    print("The page has the Source box, the Scanned box, and the scan button.")
+    print("If the browser is blank, paste that address into the address bar.")
+    print("Leave this command running. Closing the browser does not stop the scan. Closing this window does.")
+    launch_browser(url)
+    try:
+        while True:
+            time.sleep(0.5)
     except KeyboardInterrupt:
+        stop_servers(servers)
         print("\nWindow closed.", file=sys.stderr)
         return 130
     return 0
@@ -1635,11 +1892,16 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ensure_requirements()
     if args.ui or args.source is None or args.scanned is None:
-        return serve_ui(
-            args.port,
-            str(args.source) if args.source is not None else "",
-            str(args.scanned) if args.scanned is not None else "",
-        )
+        source_text = str(args.source) if args.source is not None else ""
+        scanned_text = str(args.scanned) if args.scanned is not None else ""
+        if desktop_available():
+            opened = serve_desktop(source_text, scanned_text)
+            if opened is not None:
+                return opened
+            print("Opening a browser page instead.", file=sys.stderr)
+        else:
+            print("This Python has no desktop toolkit, so DirSync is opening a browser page.", file=sys.stderr)
+        return serve_ui(args.port, source_text, scanned_text)
     source = validate_root(args.source)
     scanned = validate_root(args.scanned)
     if source == scanned:
