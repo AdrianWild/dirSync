@@ -652,14 +652,25 @@ def walk_media(root: Path, label: str) -> list[Path]:
     def on_error(err: OSError) -> None:
         print(f"Cannot read {err.filename}: {err.strerror}", file=sys.stderr)
 
-    UI.activity(f"Looking through {label}.\n{root}")
+    def note(dirpath: str) -> str:
+        try:
+            folder = Path(dirpath).relative_to(root).as_posix()
+        except ValueError:
+            folder = dirpath
+        if not folder or folder == ".":
+            folder = root.name
+        if len(folder) > 80:
+            folder = "…" + folder[-79:]
+        return f"Looking through {label}. {len(found)} pictures and videos found. {folder}"
+
+    UI.activity(f"Looking through {label}. 0 pictures and videos found.")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_error):
         if UI.cancel.is_set():
             raise ScanStopped()
         dirnames[:] = [name for name in dirnames if name.lower() not in SKIP_DIR_NAMES]
         now = time.monotonic()
         if now - last_note >= 0.1:
-            UI.activity(f"Looking through {label}. {len(found)} pictures and videos found.\n{dirpath}")
+            UI.activity(note(dirpath))
             last_note = now
         for name in filenames:
             if UI.cancel.is_set():
@@ -670,9 +681,7 @@ def walk_media(root: Path, label: str) -> list[Path]:
             ext = os.path.splitext(name)[1].lower()
             if ext not in MEDIA_EXT:
                 if examined % 400 == 0:
-                    UI.activity(
-                        f"Looking through {label}. {len(found)} pictures and videos found.\n{dirpath}"
-                    )
+                    UI.activity(note(dirpath))
                 continue
             path = Path(dirpath) / name
             try:
@@ -683,10 +692,7 @@ def walk_media(root: Path, label: str) -> list[Path]:
             if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                 continue
             found.append(path.resolve())
-            UI.activity(
-                f"Looking through {label}. {len(found)} pictures and videos found.\n{path}",
-                line=str(path),
-            )
+            UI.activity(note(dirpath), line=str(path))
     UI.activity(f"Finished looking through {label}. {len(found)} pictures and videos.")
     return found
 
@@ -837,6 +843,8 @@ def hash_all(
             UI.activity(
                 f"Checking saved hashes. {index}/{total}. {len(pending)} need a new hash.",
                 line=f"unreadable {path}",
+                done=index,
+                total=total,
             )
             continue
         relpath = path.relative_to(root).as_posix()
@@ -850,6 +858,8 @@ def hash_all(
             UI.activity(
                 f"Checking saved hashes. {index}/{total}. {len(pending)} need a new hash.",
                 line=str(path),
+                done=index,
+                total=total,
             )
             continue
         kind, dhashes, thumb, duration = hit
@@ -858,6 +868,8 @@ def hash_all(
         UI.activity(
             f"Checking saved hashes. {index}/{total}. Reused {reused}.",
             line=f"reused {path}",
+            done=index,
+            total=total,
         )
     fresh_total = len(pending)
     done = reused
@@ -1166,7 +1178,11 @@ def build_plan(files: list[MediaFile], source: Path, scanned: Path, cfg: Config)
         if index == 1 or index == total or index % 200 == 0:
             if UI.cancel.is_set():
                 raise ScanStopped()
-            UI.activity(f"Comparing Scanned with Source. {index}/{total}.\n{item.path}")
+            UI.activity(
+                f"Comparing Scanned with Source. {index}/{total}.",
+                done=index,
+                total=total,
+            )
         match = source_index.best(item)
         if match is None:
             not_on_source.append(make_move(item, scanned, TAG_NOT_ON_SOURCE, None))
@@ -1283,7 +1299,7 @@ def relocate_marks(moves: list[Move]) -> dict[Path, str]:
         if UI.cancel.is_set():
             UI.activity(f"Move stopped. {index - 1} of {total} files were already moved.")
             break
-        UI.activity(f"Moving {index}/{total}.\n{item.source}", line=str(item.source), done=index, total=total)
+        UI.activity(f"Moving {index}/{total}.", line=str(item.source), done=index, total=total)
         try:
             dest = place(item)
         except OSError as exc:
@@ -1451,7 +1467,7 @@ PAGE = """<!DOCTYPE html>
   button { margin-top: 1rem; margin-right: 0.5rem; padding: 0.45rem 0.8rem; }
   .bar { position: relative; height: 2rem; margin-top: 1rem; background: #e4ded2; color: #1c1915; overflow: hidden; }
   .bar.running { background: #3f6b4e; color: #f6f3ec; }
-  .bar > div { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #2f553c; }
+  .bar > div { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(255,255,255,0.28); }
   .bar > span { position: relative; z-index: 1; display: block; line-height: 2rem; padding: 0 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; max-height: 24rem; overflow: auto; }
 </style>
@@ -1486,8 +1502,8 @@ async function tick() {
     fill.style.width = Math.round(100 * data.done / data.total) + "%";
     fill.style.marginLeft = "0";
   } else if (data.running) {
-    slide = (slide + 6) % 80;
-    fill.style.width = "20%";
+    slide = (slide + 10) % 70;
+    fill.style.width = "32%";
     fill.style.marginLeft = slide + "%";
   } else {
     fill.style.width = "0";
@@ -1594,7 +1610,8 @@ class UiState:
         with self.lock:
             if status is not None:
                 self.message = status
-                self.action = action if action is not None else action_from_status(status)
+                headline = status.split("\n", 1)[0].strip()
+                self.action = action if action is not None else headline
             elif action is not None:
                 self.action = action
             if line:
@@ -1617,10 +1634,12 @@ class UiState:
 
     def view(self) -> dict[str, object]:
         with self.lock:
-            parts = [self.message]
+            # The bar owns the status sentence. The box is only the files,
+            # newest first, with no blank line before the rest of the list.
             if self.lines:
-                parts.append("")
-                parts.extend(reversed(self.lines))
+                body = "\n".join(reversed(self.lines))
+            else:
+                body = self.message
             return {
                 "running": self.running,
                 "stopping": self.cancel.is_set(),
@@ -1628,7 +1647,7 @@ class UiState:
                 "done": self.done,
                 "total": self.total,
                 "action": self.action,
-                "message": "\n".join(parts),
+                "message": body,
             }
 
 
@@ -1678,7 +1697,7 @@ def execute_scan(source: Path, scanned: Path, cfg: Config, relocate: bool) -> in
 
         def on_progress(done: int, total: int, reused_count: int, fresh: int, name: str) -> None:
             UI.activity(
-                f"{done}/{total} checked. Reused {reused_count}. Newly hashed {fresh}.\n{name}",
+                f"Hashing {done}/{total}. Reused {reused_count}. Newly hashed {fresh}.",
                 done=done,
                 total=total,
             )
@@ -1950,11 +1969,13 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
             if filled:
                 bar.create_rectangle(0, 0, filled, height, fill="#2f553c", outline="")
         elif running:
-            chunk = max(48, width // 6)
+            chunk = max(80, width // 3)
             slide = int(paint["slide"]) % (width + chunk)
-            bar.create_rectangle(max(0, slide - chunk), 0, min(width, slide), height, fill="#2f553c", outline="")
-            paint["slide"] = slide + max(16, width // 20)
-        bar.create_text(width / 2, height / 2, text=str(paint["action"]), fill=ink, font=("", 12))
+            bar.create_rectangle(max(0, slide - chunk), 0, min(width, slide), height, fill="#d7ebe0", outline="")
+            paint["slide"] = slide + max(24, width // 10)
+        label = str(paint["action"])
+        bar.create_text(11, height / 2 + 1, text=label, anchor="w", fill="#10281c", font=("", 11))
+        bar.create_text(10, height / 2, text=label, anchor="w", fill=ink, font=("", 11))
 
     bar.bind("<Configure>", draw_bar)
     log = tk.Text(frame, height=14, wrap="word", state="disabled")
