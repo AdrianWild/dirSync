@@ -385,14 +385,41 @@ def pixels_from_raw(raw: bytes, expected: int) -> list[int]:
     return list(raw[:expected])
 
 
+class ScanStopped(Exception):
+    """The window asked the scan to end. Hashes already saved stay in the cache."""
+
+
 def run_command(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
+    """Run a command. Stop kills it within a fraction of a second."""
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=timeout,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
+    deadline = time.monotonic() + timeout
+    stopped = False
+    timed_out = False
+    while proc.poll() is None:
+        if UI.cancel.is_set():
+            stopped = True
+            proc.kill()
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            proc.kill()
+            break
+        time.sleep(0.05)
+    try:
+        stdout, stderr = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+    if stopped:
+        raise ScanStopped()
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return subprocess.CompletedProcess(cmd, proc.returncode or 0, stdout, stderr)
 
 
 def pixels_from_ffmpeg_image(path: Path, cfg: Config) -> list[int]:
@@ -442,16 +469,22 @@ def hash_image(path: Path, cfg: Config) -> tuple[tuple[str, ...], bytes]:
     if Image is not None:
         try:
             pixels = pixels_from_pil(path, cfg)
+        except ScanStopped:
+            raise
         except Exception as exc:  # decode failures fall through to sips, then ffmpeg
             errors.append(f"pillow: {exc}")
     if pixels is None and cfg.sips and path.suffix.lower() in {".heic", ".heif", ".tif", ".tiff", ".avif"}:
         try:
             pixels = pixels_from_sips(path, cfg)
+        except ScanStopped:
+            raise
         except Exception as exc:
             errors.append(f"sips: {exc}")
     if pixels is None and cfg.ffmpeg:
         try:
             pixels = pixels_from_ffmpeg_image(path, cfg)
+        except ScanStopped:
+            raise
         except Exception as exc:
             errors.append(f"ffmpeg: {exc}")
     if pixels is None:
@@ -559,6 +592,8 @@ def hash_video(path: Path, cfg: Config) -> tuple[tuple[str, ...], bytes, float |
     hashes: list[str] = []
     thumbs: list[bytes] = []
     for timestamp in times:
+        if UI.cancel.is_set():
+            raise ScanStopped()
         pixels = frame_pixels(path, timestamp, cfg)
         digest, thumb = fingerprint(pixels, width, height, cfg.hash_size)
         hashes.append(digest)
@@ -567,6 +602,9 @@ def hash_video(path: Path, cfg: Config) -> tuple[tuple[str, ...], bytes, float |
 
 
 def hash_one(path: Path, root: Path, cfg: Config) -> MediaFile | HashError:
+    if UI.cancel.is_set():
+        raise ScanStopped()
+    UI.activity(line=str(path))
     try:
         kind = "video" if path.suffix.lower() in VIDEO_EXT else "image"
         size = path.stat().st_size
@@ -576,6 +614,8 @@ def hash_one(path: Path, root: Path, cfg: Config) -> MediaFile | HashError:
             dhashes, thumb = hash_image(path, cfg)
             duration = None
         return MediaFile(path, root, kind, dhashes, thumb, duration, size)
+    except ScanStopped:
+        raise
     except Exception as exc:
         return HashError(path, str(exc)[:500])
 
@@ -604,19 +644,35 @@ def validate_root(raw: Path) -> Path:
         raise SystemExit(1) from exc
 
 
-def walk_media(root: Path) -> list[Path]:
+def walk_media(root: Path, label: str) -> list[Path]:
     found: list[Path] = []
+    examined = 0
+    last_note = 0.0
 
     def on_error(err: OSError) -> None:
         print(f"Cannot read {err.filename}: {err.strerror}", file=sys.stderr)
 
+    UI.activity(f"Looking through {label}.\n{root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=on_error):
+        if UI.cancel.is_set():
+            raise ScanStopped()
         dirnames[:] = [name for name in dirnames if name.lower() not in SKIP_DIR_NAMES]
+        now = time.monotonic()
+        if now - last_note >= 0.1:
+            UI.activity(f"Looking through {label}. {len(found)} pictures and videos found.\n{dirpath}")
+            last_note = now
         for name in filenames:
+            if UI.cancel.is_set():
+                raise ScanStopped()
+            examined += 1
             if name.startswith("._") or name == ".DS_Store":
                 continue
             ext = os.path.splitext(name)[1].lower()
             if ext not in MEDIA_EXT:
+                if examined % 400 == 0:
+                    UI.activity(
+                        f"Looking through {label}. {len(found)} pictures and videos found.\n{dirpath}"
+                    )
                 continue
             path = Path(dirpath) / name
             try:
@@ -627,15 +683,22 @@ def walk_media(root: Path) -> list[Path]:
             if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                 continue
             found.append(path.resolve())
+            UI.activity(
+                f"Looking through {label}. {len(found)} pictures and videos found.\n{path}",
+                line=str(path),
+            )
+    UI.activity(f"Finished looking through {label}. {len(found)} pictures and videos.")
     return found
 
 
 def scan_both(roots: list[Path]) -> list[tuple[Path, Path]]:
     items: list[tuple[Path, Path]] = []
     seen: dict[Path, Path] = {}
-    for root in roots:
+    labels = ("Source", "Scanned")
+    for index, root in enumerate(roots):
+        label = labels[index] if index < len(labels) else f"Folder {index + 1}"
         print(f"Scanning {root}", file=sys.stderr)
-        for path in walk_media(root):
+        for path in walk_media(root, label):
             owner = seen.get(path)
             if owner is not None:
                 print(f"Already claimed by {owner}, skipping {path}", file=sys.stderr)
@@ -765,10 +828,16 @@ def hash_all(
     reused = 0
     total = len(items)
     for index, (path, root) in enumerate(items, start=1):
+        if UI.cancel.is_set():
+            raise ScanStopped()
         try:
             info = path.stat()
         except OSError as exc:
             errors.append(HashError(path, str(exc)[:500]))
+            UI.activity(
+                f"Checking saved hashes. {index}/{total}. {len(pending)} need a new hash.",
+                line=f"unreadable {path}",
+            )
             continue
         relpath = path.relative_to(root).as_posix()
         root_key = str(root)
@@ -778,12 +847,18 @@ def hash_all(
         if hit is None:
             mtime_ns = getattr(info, "st_mtime_ns", int(info.st_mtime * 1e9))
             pending.append((path, root, info.st_size, mtime_ns, relpath, root_key))
+            UI.activity(
+                f"Checking saved hashes. {index}/{total}. {len(pending)} need a new hash.",
+                line=str(path),
+            )
             continue
         kind, dhashes, thumb, duration = hit
         files.append(MediaFile(path, root, kind, dhashes, thumb, duration, info.st_size))
         reused += 1
-        if on_progress is not None and (reused == total or reused % 200 == 0):
-            on_progress(reused, total, reused, 0, path.name)
+        UI.activity(
+            f"Checking saved hashes. {index}/{total}. Reused {reused}.",
+            line=f"reused {path}",
+        )
     fresh_total = len(pending)
     done = reused
     if fresh_total:
@@ -804,49 +879,61 @@ def hash_all(
             on_progress(done, total, reused, 0, "")
         errors.sort(key=lambda item: str(item.path))
         return files, errors, reused
-    with ThreadPoolExecutor(max_workers=max(1, min(cfg.workers, fresh_total))) as pool:
-        futures = [pool.submit(hash_one, path, root, cfg) for path, root, *_rest in pending]
-        try:
-            for future in as_completed(futures):
-                result = future.result()
-                done += 1
-                fresh = done - reused
-                if interactive or done == total or fresh % 25 == 0:
-                    prefix = "\r" if interactive else ""
-                    end = "" if interactive else "\n"
-                    print(
-                        f"{prefix}Hashed {done}/{total}  new {fresh}  saved {reused}  {result.path.name[:40]:<40}",
-                        end=end,
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                if on_progress is not None:
-                    on_progress(done, total, reused, fresh, result.path.name)
-                if isinstance(result, HashError):
-                    errors.append(result)
-                    continue
-                files.append(result)
-                if cache is not None and result.path in meta:
-                    size, mtime_ns, relpath, root_key = meta[result.path]
-                    cache.put(
-                        root_key,
-                        relpath,
-                        size,
-                        mtime_ns,
-                        result.kind,
-                        result.dhashes,
-                        result.thumb,
-                        result.duration,
-                        algo,
-                    )
-        except KeyboardInterrupt:
-            pool.shutdown(cancel_futures=True, wait=False)
-            print(file=sys.stderr)
-            print(
-                f"Stopped. {done - reused} new hash(es) are already saved in {cache_path()}.",
-                file=sys.stderr,
-            )
-            raise
+    pool = ThreadPoolExecutor(max_workers=max(1, min(cfg.workers, fresh_total)))
+    futures = [pool.submit(hash_one, path, root, cfg) for path, root, *_rest in pending]
+    closed = False
+    try:
+        for future in as_completed(futures):
+            if UI.cancel.is_set():
+                raise ScanStopped()
+            result = future.result()
+            done += 1
+            fresh = done - reused
+            if interactive or done == total or fresh % 25 == 0:
+                prefix = "\r" if interactive else ""
+                end = "" if interactive else "\n"
+                print(
+                    f"{prefix}Hashed {done}/{total}  new {fresh}  saved {reused}  {result.path.name[:40]:<40}",
+                    end=end,
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if on_progress is not None:
+                on_progress(done, total, reused, fresh, str(result.path))
+            if isinstance(result, HashError):
+                errors.append(result)
+                continue
+            files.append(result)
+            if cache is not None and result.path in meta:
+                size, mtime_ns, relpath, root_key = meta[result.path]
+                cache.put(
+                    root_key,
+                    relpath,
+                    size,
+                    mtime_ns,
+                    result.kind,
+                    result.dhashes,
+                    result.thumb,
+                    result.duration,
+                    algo,
+                )
+    except KeyboardInterrupt:
+        for future in futures:
+            future.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+        closed = True
+        print(file=sys.stderr)
+        print(
+            f"Stopped. {done - reused} new hash(es) are already saved in {cache_path()}.",
+            file=sys.stderr,
+        )
+        raise
+    finally:
+        if not closed:
+            for future in futures:
+                if UI.cancel.is_set():
+                    future.cancel()
+            pool.shutdown(wait=True, cancel_futures=UI.cancel.is_set())
     print(file=sys.stderr)
     errors.sort(key=lambda item: str(item.path))
     return files, errors, reused
@@ -1074,7 +1161,12 @@ def build_plan(files: list[MediaFile], source: Path, scanned: Path, cfg: Config)
     scanned_index = PrimaryIndex(scanned_files, cfg)
     duplicated: list[Move] = []
     not_on_source: list[Move] = []
-    for item in scanned_files:
+    total = len(scanned_files)
+    for index, item in enumerate(scanned_files, start=1):
+        if index == 1 or index == total or index % 200 == 0:
+            if UI.cancel.is_set():
+                raise ScanStopped()
+            UI.activity(f"Comparing Scanned with Source. {index}/{total}.\n{item.path}")
         match = source_index.best(item)
         if match is None:
             not_on_source.append(make_move(item, scanned, TAG_NOT_ON_SOURCE, None))
@@ -1186,7 +1278,12 @@ def place(item: Move) -> Path:
 
 def relocate_marks(moves: list[Move]) -> dict[Path, str]:
     outcomes: dict[Path, str] = {}
-    for item in moves:
+    total = len(moves)
+    for index, item in enumerate(moves, start=1):
+        if UI.cancel.is_set():
+            UI.activity(f"Move stopped. {index - 1} of {total} files were already moved.")
+            break
+        UI.activity(f"Moving {index}/{total}.\n{item.source}", line=str(item.source), done=index, total=total)
         try:
             dest = place(item)
         except OSError as exc:
@@ -1354,12 +1451,12 @@ PAGE = """<!DOCTYPE html>
   button { margin-top: 1rem; margin-right: 0.5rem; padding: 0.45rem 0.8rem; }
   .bar { height: 1rem; background: #e4ded2; margin-top: 1rem; }
   .bar > div { height: 100%; background: #3f6b4e; width: 0; }
-  pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; }
+  pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; max-height: 24rem; overflow: auto; }
 </style>
 </head>
 <body>
 <h1>DirSync</h1>
-<p class="note">The Source drive is not changed. Hashes are saved as each file finishes, in DirSyncCache.sqlite next to the script. Closing this page does not stop the scan. Closing the command window does, and every hash already saved is kept.</p>
+<p class="note">The Source drive is not changed. Hashes are saved as each file finishes, in DirSyncCache.sqlite next to the script. Stop ends the scan and leaves MarkedFiles unchanged. Closing this page does not stop the scan. Closing the command window does.</p>
 <label>Source (master)
   <input id="source" type="text" value="__SOURCE__" placeholder="Source folder">
 </label>
@@ -1367,6 +1464,7 @@ PAGE = """<!DOCTYPE html>
   <input id="scanned" type="text" value="__SCANNED__" placeholder="Scanned folder">
 </label>
 <button id="start" type="button">Scan and write MarkedFiles</button>
+<button id="stop" type="button" disabled>Stop</button>
 <button id="move" type="button" disabled>Relocate marked files</button>
 <div class="bar"><div id="fill"></div></div>
 <pre id="log">Ready.</pre>
@@ -1374,13 +1472,16 @@ PAGE = """<!DOCTYPE html>
 const log = document.getElementById("log");
 const fill = document.getElementById("fill");
 const move = document.getElementById("move");
+const stop = document.getElementById("stop");
 async function tick() {
   const data = await (await fetch("/api/status")).json();
   const width = data.total ? Math.round(100 * data.done / data.total) : 0;
   fill.style.width = width + "%";
   log.textContent = data.message || "Ready.";
+  log.scrollTop = 0;
   move.disabled = !data.can_relocate || data.running;
   document.getElementById("start").disabled = data.running;
+  stop.disabled = !data.running || data.stopping;
 }
 async function post(url, body) {
   const response = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
@@ -1392,7 +1493,8 @@ document.getElementById("start").onclick = () => post("/api/start", {
   scanned: document.getElementById("scanned").value
 });
 move.onclick = () => post("/api/relocate", {});
-setInterval(tick, 1000);
+stop.onclick = () => post("/api/stop", {});
+setInterval(tick, 400);
 tick();
 </script>
 </body>
@@ -1403,11 +1505,13 @@ tick();
 class UiState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.cancel = threading.Event()
         self.running = False
         self.can_relocate = False
         self.done = 0
         self.total = 0
         self.message = "Ready."
+        self.lines: list[str] = []
         self.plan: Plan | None = None
         self.source: Path | None = None
         self.scanned: Path | None = None
@@ -1415,17 +1519,51 @@ class UiState:
 
     def set(self, **kwargs: object) -> None:
         with self.lock:
+            if kwargs.pop("clear_lines", False):
+                self.lines.clear()
             for key, value in kwargs.items():
                 setattr(self, key, value)
 
+    def activity(
+        self,
+        status: str | None = None,
+        line: str | None = None,
+        done: int | None = None,
+        total: int | None = None,
+    ) -> None:
+        with self.lock:
+            if status is not None:
+                self.message = status
+            if line:
+                self.lines.append(line)
+                if len(self.lines) > 100:
+                    self.lines = self.lines[-100:]
+            if done is not None:
+                self.done = done
+            if total is not None:
+                self.total = total
+
+    def request_stop(self) -> bool:
+        with self.lock:
+            if not self.running:
+                return False
+            self.cancel.set()
+            self.message = "Stopping after the current file. Hashes already saved are kept."
+            return True
+
     def view(self) -> dict[str, object]:
         with self.lock:
+            parts = [self.message]
+            if self.lines:
+                parts.append("")
+                parts.extend(reversed(self.lines))
             return {
                 "running": self.running,
+                "stopping": self.cancel.is_set(),
                 "can_relocate": self.can_relocate and self.plan is not None,
                 "done": self.done,
                 "total": self.total,
-                "message": self.message,
+                "message": "\n".join(parts),
             }
 
 
@@ -1455,65 +1593,106 @@ def format_status(
 
 
 def execute_scan(source: Path, scanned: Path, cfg: Config, relocate: bool) -> int:
-    """Shared by the command line and the browser window."""
-    items = scan_both([source, scanned])
-    for root, label in ((source, "Source"), (scanned, "Scanned")):
-        images, videos = count_kinds(items, root)
-        print(f"{label}: {images} pictures, {videos} videos")
-    if any(path.suffix.lower() in VIDEO_EXT for path, _root in items) and not cfg.ffmpeg:
-        print("ffmpeg was not found. Videos will be reported as unreadable.", file=sys.stderr)
+    """Shared by the command line and the window."""
     files: list[MediaFile] = []
     errors: list[HashError] = []
     reused = 0
-    cache = HashCache(cache_path())
+    cache: HashCache | None = None
+    try:
+        UI.activity("Looking through the folders for pictures and videos.")
+        items = scan_both([source, scanned])
+        if UI.cancel.is_set():
+            raise ScanStopped()
+        for root, label in ((source, "Source"), (scanned, "Scanned")):
+            images, videos = count_kinds(items, root)
+            print(f"{label}: {images} pictures, {videos} videos")
+            UI.activity(f"{label}: {images} pictures, {videos} videos.")
+        if any(path.suffix.lower() in VIDEO_EXT for path, _root in items) and not cfg.ffmpeg:
+            print("ffmpeg was not found. Videos will be reported as unreadable.", file=sys.stderr)
+        cache = HashCache(cache_path())
 
-    def on_progress(done: int, total: int, reused_count: int, fresh: int, name: str) -> None:
+        def on_progress(done: int, total: int, reused_count: int, fresh: int, name: str) -> None:
+            UI.activity(
+                f"{done}/{total} checked. Reused {reused_count}. Newly hashed {fresh}.\n{name}",
+                done=done,
+                total=total,
+            )
+
+        try:
+            if items:
+                UI.activity(f"Checking saved hashes for {len(items)} files, then hashing what changed.")
+                started = time.perf_counter()
+                files, errors, reused = hash_all(items, cfg, cache, on_progress)
+                elapsed = time.perf_counter() - started
+                print(
+                    f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, "
+                    f"reused {reused}, unreadable {len(errors)}."
+                )
+                print(f"Hash file: {cache.path}")
+            else:
+                print("No picture or video files found.")
+                UI.activity("No picture or video files found.")
+        finally:
+            cache.close()
+            cache = None
+        if UI.cancel.is_set():
+            raise ScanStopped()
+        UI.activity("Comparing the Source drive with the Scanned drive.")
+        plan = build_plan(files, source, scanned, cfg)
+        if UI.cancel.is_set():
+            raise ScanStopped()
+        print_plan(source, scanned, plan, errors)
+        outcomes = {item.source: "planned" for item in plan.duplicated + plan.not_on_source}
+        if relocate:
+            outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
+            for item in plan.duplicated + plan.not_on_source:
+                outcomes.setdefault(item.source, "planned")
+        publish_marks(source, scanned, plan, outcomes)
+        summary = format_status(source, scanned, plan, errors, reused, len(files))
+        if relocate:
+            failed = sum(1 for status in outcomes.values() if status.startswith("failed"))
+            moved = sum(1 for status in outcomes.values() if status == "moved")
+            if UI.cancel.is_set():
+                summary += (
+                    f"\nMove stopped. Relocated {moved} file(s). Failed {failed}. "
+                    "Files not reached were left in place."
+                )
+            else:
+                summary += f"\nRelocated {moved} file(s). Failed {failed}."
+            print(summary)
+            UI.set(plan=plan, can_relocate=False, message=summary, clear_lines=True)
+            print("The Source drive was not modified. Nothing was deleted.")
+            return 1 if failed else 0
+        summary += "\nNo files were moved. Use Relocate marked files in the window, or pass --relocateFiles."
+        print(summary)
         UI.set(
-            done=done,
-            total=total,
+            plan=plan,
+            source=source,
+            scanned=scanned,
+            cfg=cfg,
+            can_relocate=True,
+            message=summary,
+            clear_lines=True,
+        )
+        return 0
+    except ScanStopped:
+        print(
+            "Scan stopped. MarkedFiles was not changed. Hashes already saved stay in the cache.",
+            file=sys.stderr,
+        )
+        UI.set(
+            plan=None,
+            can_relocate=False,
             message=(
-                f"Saved hashes stay in {cache.path}\n"
-                f"{done}/{total} checked. Reused {reused_count}. Newly hashed {fresh}.\n"
-                f"Last file: {name}"
+                "Scan stopped.\n"
+                "MarkedFiles was not changed.\n"
+                "Hashes already saved stay in the cache. The next scan skips those files."
             ),
         )
-
-    try:
-        if items:
-            UI.set(message="Checking saved hashes, then hashing files that are new or changed.")
-            started = time.perf_counter()
-            files, errors, reused = hash_all(items, cfg, cache, on_progress)
-            elapsed = time.perf_counter() - started
-            print(
-                f"Hash finished in {elapsed:.1f}s. Readable {len(files)}, "
-                f"reused {reused}, unreadable {len(errors)}."
-            )
-            print(f"Hash file: {cache.path}")
-        else:
-            print("No picture or video files found.")
+        return 0
     finally:
-        cache.close()
-    plan = build_plan(files, source, scanned, cfg)
-    print_plan(source, scanned, plan, errors)
-    outcomes = {item.source: "planned" for item in plan.duplicated + plan.not_on_source}
-    if relocate:
-        outcomes = relocate_marks(plan.duplicated + plan.not_on_source)
-        for item in plan.duplicated + plan.not_on_source:
-            outcomes.setdefault(item.source, "planned")
-    publish_marks(source, scanned, plan, outcomes)
-    summary = format_status(source, scanned, plan, errors, reused, len(files))
-    if relocate:
-        failed = sum(1 for status in outcomes.values() if status.startswith("failed"))
-        moved = sum(1 for status in outcomes.values() if status == "moved")
-        summary += f"\nRelocated {moved} file(s). Failed {failed}."
-        print(summary)
-        UI.set(plan=plan, can_relocate=False, message=summary)
-        print("The Source drive was not modified. Nothing was deleted.")
-        return 1 if failed else 0
-    summary += "\nNo files were moved. Pass --relocateFiles, or use the window button, to move them."
-    print(summary)
-    UI.set(plan=plan, source=source, scanned=scanned, cfg=cfg, can_relocate=True, message=summary)
-    return 0
+        if cache is not None:
+            cache.close()
 
 
 def folder_pair(source_text: str, scanned_text: str) -> tuple[Path, Path]:
@@ -1556,16 +1735,17 @@ def try_begin_scan(source_text: str, scanned_text: str) -> str | None:
         mae=15,
         workers=max(2, min(4, os.cpu_count() or 2)),
     ))
-    UI.set(
-        source=source,
-        scanned=scanned,
-        cfg=cfg,
-        plan=None,
-        done=0,
-        total=0,
-        can_relocate=False,
-        message="Starting the scan.",
-    )
+    with UI.lock:
+        UI.cancel.clear()
+        UI.lines.clear()
+        UI.done = 0
+        UI.total = 0
+        UI.plan = None
+        UI.can_relocate = False
+        UI.source = source
+        UI.scanned = scanned
+        UI.cfg = cfg
+        UI.message = "Starting the scan.\nLooking through the folders for pictures and videos."
 
     def work() -> None:
         try:
@@ -1588,6 +1768,8 @@ def try_begin_relocate() -> str | None:
         scanned = UI.scanned
         UI.running = True
         UI.can_relocate = False
+        UI.cancel.clear()
+        UI.lines.clear()
 
     def work() -> None:
         try:
@@ -1596,7 +1778,19 @@ def try_begin_relocate() -> str | None:
             publish_marks(source, scanned, plan, outcomes)
             failed = sum(1 for status in outcomes.values() if str(status).startswith("failed"))
             moved = sum(1 for status in outcomes.values() if status == "moved")
-            UI.set(message=f"Relocated {moved} file(s). Failed {failed}. Nothing was deleted.")
+            if UI.cancel.is_set():
+                UI.set(
+                    message=(
+                        f"Move stopped. Relocated {moved} file(s). Failed {failed}. "
+                        "Files not reached were left in place. Nothing was deleted."
+                    ),
+                    clear_lines=True,
+                )
+            else:
+                UI.set(
+                    message=f"Relocated {moved} file(s). Failed {failed}. Nothing was deleted.",
+                    clear_lines=True,
+                )
         except Exception as exc:
             UI.set(message=f"Stopped: {exc}")
         finally:
@@ -1636,8 +1830,8 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         wraplength=600,
         text=(
             "The Source drive is not changed. Hashes are saved as each file finishes, "
-            "in DirSyncCache.sqlite next to this script. Closing this window stops the scan. "
-            "Hashes already saved are kept."
+            "in DirSyncCache.sqlite next to this script. Stop ends the scan and leaves "
+            "MarkedFiles unchanged. Closing this window also stops the scan."
         ),
     ).pack(anchor="w")
 
@@ -1665,6 +1859,9 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     buttons.pack(anchor="w", pady=12)
     start = ttk.Button(buttons, text="Scan and write MarkedFiles")
     start.pack(side="left")
+    stop = ttk.Button(buttons, text="Stop")
+    stop.pack(side="left", padx=(8, 0))
+    stop.state(["disabled"])
     move = ttk.Button(buttons, text="Relocate marked files")
     move.pack(side="left", padx=(8, 0))
     move.state(["disabled"])
@@ -1681,6 +1878,7 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         log.configure(state="normal")
         log.delete("1.0", "end")
         log.insert("end", text)
+        log.see("1.0")
         log.configure(state="disabled")
 
     def on_start() -> None:
@@ -1688,28 +1886,50 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         if error:
             show(error)
 
+    def on_stop() -> None:
+        if not UI.request_stop():
+            show("Nothing is running.")
+
     def on_move() -> None:
         error = try_begin_relocate()
         if error:
             show(error)
 
     start.configure(command=on_start)
+    stop.configure(command=on_stop)
     move.configure(command=on_move)
+    pulsing = {"on": False}
 
     def poll() -> None:
         view = UI.view()
         total = int(view["total"] or 0)
         done = int(view["done"] or 0)
-        if total > 0:
-            progress.configure(maximum=total, value=min(done, total))
+        running = bool(view["running"])
+        if running and total <= 0:
+            if not pulsing["on"]:
+                progress.configure(mode="indeterminate")
+                progress.start(12)
+                pulsing["on"] = True
         else:
-            progress.configure(maximum=1, value=0)
+            if pulsing["on"]:
+                progress.stop()
+                progress.configure(mode="determinate")
+                pulsing["on"] = False
+            if total > 0:
+                progress.configure(maximum=total, value=min(done, total))
+            else:
+                progress.configure(maximum=1, value=0)
         show(str(view["message"] or "Ready."))
-        if view["running"]:
+        if running:
             start.state(["disabled"])
             move.state(["disabled"])
+            if view["stopping"]:
+                stop.state(["disabled"])
+            else:
+                stop.state(["!disabled"])
         else:
             start.state(["!disabled"])
+            stop.state(["disabled"])
             if view["can_relocate"]:
                 move.state(["!disabled"])
             else:
@@ -1779,6 +1999,12 @@ def make_handler(prefill_source: str, prefill_scanned: str) -> type[BaseHTTPRequ
                 return
             if self.path == "/api/relocate":
                 self._relocate()
+                return
+            if self.path == "/api/stop":
+                if UI.request_stop():
+                    self._send(200, b'{"ok":true}', "application/json")
+                else:
+                    self._send(409, b'{"error":"nothing is running"}', "application/json")
                 return
             self._send(404, b'{"error":"not found"}', "application/json")
 
