@@ -1449,8 +1449,10 @@ PAGE = """<!DOCTYPE html>
   label { display: block; margin-top: 0.8rem; }
   input[type=text] { width: 100%; box-sizing: border-box; padding: 0.45rem; font: 1rem Consolas, monospace; }
   button { margin-top: 1rem; margin-right: 0.5rem; padding: 0.45rem 0.8rem; }
-  .bar { height: 1rem; background: #e4ded2; margin-top: 1rem; }
-  .bar > div { height: 100%; background: #3f6b4e; width: 0; }
+  .bar { position: relative; height: 2rem; margin-top: 1rem; background: #e4ded2; color: #1c1915; overflow: hidden; }
+  .bar.running { background: #3f6b4e; color: #f6f3ec; }
+  .bar > div { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: #2f553c; }
+  .bar > span { position: relative; z-index: 1; display: block; line-height: 2rem; padding: 0 0.7rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   pre { white-space: pre-wrap; background: #fff; padding: 0.8rem; max-height: 24rem; overflow: auto; }
 </style>
 </head>
@@ -1466,17 +1468,31 @@ PAGE = """<!DOCTYPE html>
 <button id="start" type="button">Scan and write MarkedFiles</button>
 <button id="stop" type="button" disabled>Stop</button>
 <button id="move" type="button" disabled>Relocate marked files</button>
-<div class="bar"><div id="fill"></div></div>
+<div class="bar" id="bar"><div id="fill"></div><span id="action">Ready</span></div>
 <pre id="log">Ready.</pre>
 <script>
 const log = document.getElementById("log");
 const fill = document.getElementById("fill");
+const bar = document.getElementById("bar");
+const action = document.getElementById("action");
 const move = document.getElementById("move");
 const stop = document.getElementById("stop");
+let slide = 0;
 async function tick() {
   const data = await (await fetch("/api/status")).json();
-  const width = data.total ? Math.round(100 * data.done / data.total) : 0;
-  fill.style.width = width + "%";
+  action.textContent = data.action || "Ready";
+  bar.classList.toggle("running", !!data.running);
+  if (data.total) {
+    fill.style.width = Math.round(100 * data.done / data.total) + "%";
+    fill.style.marginLeft = "0";
+  } else if (data.running) {
+    slide = (slide + 6) % 80;
+    fill.style.width = "20%";
+    fill.style.marginLeft = slide + "%";
+  } else {
+    fill.style.width = "0";
+    fill.style.marginLeft = "0";
+  }
   log.textContent = data.message || "Ready.";
   log.scrollTop = 0;
   move.disabled = !data.can_relocate || data.running;
@@ -1502,6 +1518,46 @@ tick();
 """
 
 
+def action_from_status(status: str) -> str:
+    """Short label for the bar. The box keeps the longer status and the file list."""
+    first = status.split("\n", 1)[0].strip()
+    lower = first.lower()
+    count = re.search(r"(\d+)\s*/\s*(\d+)", first)
+    counted = f"{count.group(1)} / {count.group(2)}" if count else ""
+
+    def with_count(label: str) -> str:
+        return f"{label} {counted}" if counted else label
+
+    if lower.startswith("looking through source"):
+        return "Looking through Source"
+    if lower.startswith("looking through scanned"):
+        return "Looking through Scanned"
+    if lower.startswith("looking through"):
+        return "Looking through folders"
+    if lower.startswith("checking saved"):
+        return with_count("Checking saved hashes")
+    if lower.startswith("comparing"):
+        return with_count("Comparing Scanned with Source")
+    if lower.startswith("moving"):
+        return with_count("Moving marked files")
+    if lower.startswith("move stopped"):
+        return "Move stopped"
+    if lower.startswith("stopping"):
+        return "Stopping"
+    if lower.startswith("scan stopped"):
+        return "Scan stopped"
+    if lower.startswith("relocated") or lower.startswith("source:") or lower.startswith("no picture"):
+        return "Finished"
+    if lower.startswith("ready"):
+        return "Ready"
+    if lower.startswith("stopped"):
+        return "Stopped"
+    if "checked" in lower and count:
+        return f"Hashing {counted}"
+    sentence = first.split(". ", 1)[0]
+    return sentence if len(sentence) <= 72 else sentence[:69] + "..."
+
+
 class UiState:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -1510,6 +1566,7 @@ class UiState:
         self.can_relocate = False
         self.done = 0
         self.total = 0
+        self.action = "Ready"
         self.message = "Ready."
         self.lines: list[str] = []
         self.plan: Plan | None = None
@@ -1521,6 +1578,8 @@ class UiState:
         with self.lock:
             if kwargs.pop("clear_lines", False):
                 self.lines.clear()
+            if "message" in kwargs and "action" not in kwargs:
+                self.action = action_from_status(str(kwargs["message"]))
             for key, value in kwargs.items():
                 setattr(self, key, value)
 
@@ -1530,10 +1589,14 @@ class UiState:
         line: str | None = None,
         done: int | None = None,
         total: int | None = None,
+        action: str | None = None,
     ) -> None:
         with self.lock:
             if status is not None:
                 self.message = status
+                self.action = action if action is not None else action_from_status(status)
+            elif action is not None:
+                self.action = action
             if line:
                 self.lines.append(line)
                 if len(self.lines) > 100:
@@ -1548,6 +1611,7 @@ class UiState:
             if not self.running:
                 return False
             self.cancel.set()
+            self.action = "Stopping"
             self.message = "Stopping after the current file. Hashes already saved are kept."
             return True
 
@@ -1563,6 +1627,7 @@ class UiState:
                 "can_relocate": self.can_relocate and self.plan is not None,
                 "done": self.done,
                 "total": self.total,
+                "action": self.action,
                 "message": "\n".join(parts),
             }
 
@@ -1745,6 +1810,7 @@ def try_begin_scan(source_text: str, scanned_text: str) -> str | None:
         UI.source = source
         UI.scanned = scanned
         UI.cfg = cfg
+        UI.action = "Looking through folders"
         UI.message = "Starting the scan.\nLooking through the folders for pictures and videos."
 
     def work() -> None:
@@ -1865,8 +1931,32 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     move = ttk.Button(buttons, text="Relocate marked files")
     move.pack(side="left", padx=(8, 0))
     move.state(["disabled"])
-    progress = ttk.Progressbar(frame, mode="determinate", maximum=1)
-    progress.pack(fill="x")
+    bar = tk.Canvas(frame, height=32, highlightthickness=0, bg="#e4ded2")
+    bar.pack(fill="x")
+    paint = {"action": "Ready", "done": 0, "total": 0, "running": False, "slide": 0}
+
+    def draw_bar(_event: object = None) -> None:
+        width = max(bar.winfo_width(), 1)
+        height = 32
+        running = bool(paint["running"])
+        total = int(paint["total"])
+        done = int(paint["done"])
+        bar.delete("all")
+        background = "#3f6b4e" if running else "#e4ded2"
+        ink = "#f6f3ec" if running else "#1c1915"
+        bar.create_rectangle(0, 0, width, height, fill=background, outline="")
+        if running and total > 0:
+            filled = int(width * min(done, total) / total)
+            if filled:
+                bar.create_rectangle(0, 0, filled, height, fill="#2f553c", outline="")
+        elif running:
+            chunk = max(48, width // 6)
+            slide = int(paint["slide"]) % (width + chunk)
+            bar.create_rectangle(max(0, slide - chunk), 0, min(width, slide), height, fill="#2f553c", outline="")
+            paint["slide"] = slide + max(16, width // 20)
+        bar.create_text(width / 2, height / 2, text=str(paint["action"]), fill=ink, font=("", 12))
+
+    bar.bind("<Configure>", draw_bar)
     log = tk.Text(frame, height=14, wrap="word", state="disabled")
     log.pack(fill="both", expand=True, pady=(12, 0))
     shown = {"text": ""}
@@ -1898,27 +1988,17 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     start.configure(command=on_start)
     stop.configure(command=on_stop)
     move.configure(command=on_move)
-    pulsing = {"on": False}
 
     def poll() -> None:
         view = UI.view()
         total = int(view["total"] or 0)
         done = int(view["done"] or 0)
         running = bool(view["running"])
-        if running and total <= 0:
-            if not pulsing["on"]:
-                progress.configure(mode="indeterminate")
-                progress.start(12)
-                pulsing["on"] = True
-        else:
-            if pulsing["on"]:
-                progress.stop()
-                progress.configure(mode="determinate")
-                pulsing["on"] = False
-            if total > 0:
-                progress.configure(maximum=total, value=min(done, total))
-            else:
-                progress.configure(maximum=1, value=0)
+        paint["action"] = str(view.get("action") or "Ready")
+        paint["done"] = done
+        paint["total"] = total
+        paint["running"] = running
+        draw_bar()
         show(str(view["message"] or "Ready."))
         if running:
             start.state(["disabled"])
