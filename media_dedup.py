@@ -31,9 +31,9 @@ ffmpeg is not already on the command path, imageio-ffmpeg is installed and
 supplies a matching ffmpeg for Windows, macOS, or Linux.
 
 Run:
+  py media_dedup.py
   python media_dedup.py E:\\Source F:\\Scanned
   python media_dedup.py E:\\Source F:\\Scanned --relocateFiles
-  python media_dedup.py --ui
 """
 
 from __future__ import annotations
@@ -1634,15 +1634,12 @@ def serve_ui(port: int, prefill_source: str, prefill_scanned: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     ensure_requirements()
-    if args.ui:
+    if args.ui or args.source is None or args.scanned is None:
         return serve_ui(
             args.port,
             str(args.source) if args.source is not None else "",
             str(args.scanned) if args.scanned is not None else "",
         )
-    if args.source is None or args.scanned is None:
-        print("Pass the Source directory and the Scanned directory, or run with --ui.", file=sys.stderr)
-        return 1
     source = validate_root(args.source)
     scanned = validate_root(args.scanned)
     if source == scanned:
