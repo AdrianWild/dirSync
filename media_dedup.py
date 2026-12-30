@@ -738,6 +738,42 @@ def cache_path() -> Path:
     return Path(__file__).resolve().parent / CACHE_NAME
 
 
+def clean_cache() -> str | None:
+    """Delete the hash database. Pictures, videos, and MarkedFiles stay in place."""
+    with UI.lock:
+        if UI.running:
+            return "A scan is running. Stop it before cleaning the database."
+        removed: list[str] = []
+        problems: list[str] = []
+        base = cache_path()
+        for path in (base, Path(str(base) + "-wal"), Path(str(base) + "-shm")):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                problems.append(f"{path.name}: {exc.strerror or exc}")
+                continue
+            removed.append(path.name)
+        if problems:
+            message = "Could not remove " + "; ".join(problems) + ". Photos and videos were not changed."
+        elif removed:
+            message = (
+                "Cleaned the hash database (" + ", ".join(removed) + "). "
+                "The next scan hashes every picture and video again. "
+                "Photos and videos were not changed."
+            )
+        else:
+            message = "The hash database is already empty. Photos and videos were not changed."
+        UI.lines.clear()
+        UI.done = 0
+        UI.total = 0
+        UI.action = "Ready"
+        UI.message = message
+        UI.eta.reset()
+        return message if problems else None
+
+
 class HashCache:
     """Saved hashes beside the script. A matching size and mtime is reused."""
 
@@ -1486,6 +1522,7 @@ PAGE = """<!DOCTYPE html>
 <button id="start" type="button">Scan and write MarkedFiles</button>
 <button id="stop" type="button" disabled>Stop</button>
 <button id="move" type="button" disabled>Relocate marked files</button>
+<button id="clean" type="button">Clean DB</button>
 <div class="bar" id="bar"><div id="fill"></div><span id="action">Ready</span><span id="eta"></span></div>
 <pre id="log">Ready.</pre>
 <script>
@@ -1518,6 +1555,7 @@ async function tick() {
   log.scrollTop = 0;
   move.disabled = !data.can_relocate || data.running;
   document.getElementById("start").disabled = data.running;
+  document.getElementById("clean").disabled = data.running;
   stop.disabled = !data.running || data.stopping;
 }
 async function post(url, body) {
@@ -1531,6 +1569,10 @@ document.getElementById("start").onclick = () => post("/api/start", {
 });
 move.onclick = () => post("/api/relocate", {});
 stop.onclick = () => post("/api/stop", {});
+document.getElementById("clean").onclick = () => {
+  if (!confirm("Delete saved hashes in DirSyncCache.sqlite? The next scan hashes every picture and video again. Photos and videos are not deleted.")) return;
+  post("/api/clean", {});
+};
 setInterval(tick, 400);
 tick();
 </script>
@@ -2039,7 +2081,7 @@ def desktop_available() -> bool:
 def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     """Open a desktop window. Return None when this Python has no working Tk."""
     import tkinter as tk
-    from tkinter import filedialog, font as tkfont, ttk
+    from tkinter import filedialog, font as tkfont, messagebox, ttk
 
     try:
         root = tk.Tk()
@@ -2093,6 +2135,8 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
     move = ttk.Button(buttons, text="Relocate marked files")
     move.pack(side="left", padx=(8, 0))
     move.state(["disabled"])
+    clean = ttk.Button(buttons, text="Clean DB")
+    clean.pack(side="left", padx=(8, 0))
     bar = tk.Canvas(frame, height=32, highlightthickness=0, bg="#e4ded2")
     bar.pack(fill="x")
     bar_font = tkfont.Font(root, font=("", 11))
@@ -2163,9 +2207,25 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         if error:
             show(error)
 
+    def on_clean() -> None:
+        if UI.running:
+            show("A scan is running. Stop it before cleaning the database.")
+            return
+        agreed = messagebox.askyesno(
+            "Clean DB",
+            "Delete saved hashes in DirSyncCache.sqlite?\n\n"
+            "The next scan hashes every picture and video again. "
+            "Photos and videos are not deleted.",
+            parent=root,
+        )
+        if not agreed:
+            return
+        clean_cache()
+
     start.configure(command=on_start)
     stop.configure(command=on_stop)
     move.configure(command=on_move)
+    clean.configure(command=on_clean)
 
     def poll() -> None:
         view = UI.view()
@@ -2182,6 +2242,7 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         if running:
             start.state(["disabled"])
             move.state(["disabled"])
+            clean.state(["disabled"])
             if view["stopping"]:
                 stop.state(["disabled"])
             else:
@@ -2189,6 +2250,7 @@ def serve_desktop(prefill_source: str, prefill_scanned: str) -> int | None:
         else:
             start.state(["!disabled"])
             stop.state(["disabled"])
+            clean.state(["!disabled"])
             if view["can_relocate"]:
                 move.state(["!disabled"])
             else:
@@ -2264,6 +2326,13 @@ def make_handler(prefill_source: str, prefill_scanned: str) -> type[BaseHTTPRequ
                     self._send(200, b'{"ok":true}', "application/json")
                 else:
                     self._send(409, b'{"error":"nothing is running"}', "application/json")
+                return
+            if self.path == "/api/clean":
+                error = clean_cache()
+                if error:
+                    self._send(409, json.dumps({"error": error}).encode("utf-8"), "application/json")
+                else:
+                    self._send(200, b'{"ok":true}', "application/json")
                 return
             self._send(404, b'{"error":"not found"}', "application/json")
 
